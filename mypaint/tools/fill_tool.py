@@ -1,94 +1,65 @@
-import struct
-
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QColor, QCursor, QImage, QMouseEvent
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtGui import QColor, QCursor, QImage, QMouseEvent, QPainter
 
 from .base_tool import BaseTool
 
 
-class FloodFillWorker(QThread):
-    finished = Signal(QImage)
-    progress = Signal(int)
+def flood_fill(image: QImage, x: int, y: int, color: QColor) -> QImage | None:
+    """Return `image` with the area around (x, y) filled, or None if nothing would change.
 
-    def __init__(
-        self, image: QImage, start_x: int, start_y: int, fill_color: QColor, tolerance: int = 0
-    ):
-        super().__init__()
-        self._image = image.convertToFormat(QImage.Format.Format_ARGB32)
-        self._start_x = start_x
-        self._start_y = start_y
-        self._fill_color = fill_color.rgba()
-        self._tolerance = tolerance
-        self._cancelled = False
+    Qt marks every pixel of the clicked colour in one go, giving one byte per pixel. The fill
+    then works on whole horizontal runs with bytes.find(), so it needs no per-pixel Python.
+    """
+    if not image.valid(x, y):
+        return None
+    source = image.convertToFormat(QImage.Format.Format_ARGB32)
+    target = source.pixel(x, y)
+    if target == color.rgba():
+        return None
 
-    def cancel(self) -> None:
-        self._cancelled = True
+    w, h = source.width(), source.height()
+    mask = source.createMaskFromColor(target, Qt.MaskMode.MaskInColor).convertToFormat(
+        QImage.Format.Format_Grayscale8
+    )
+    stride = mask.bytesPerLine()
+    # Non-zero bytes are pixels still to be filled.
+    todo = bytearray(mask.constBits())
+    wanted = todo[y * stride + x]
+    other = 255 - wanted
 
-    def run(self) -> None:
-        w = self._image.width()
-        h = self._image.height()
-        bpl = self._image.bytesPerLine()
+    result = image.copy()
+    painter = QPainter(result)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
 
-        data = bytearray(self._image.constBits())
-        get_pixel = lambda x, y: struct.unpack_from(
-            "<I", data, y * bpl + x * 4
-        )[0]
-        set_pixel = lambda x, y, c: struct.pack_into(
-            "<I", data, y * bpl + x * 4, c
-        )
+    stack = [(x, y)]
+    while stack:
+        cx, cy = stack.pop()
+        row = cy * stride
+        if todo[row + cx] != wanted:
+            continue
+        left = todo.rfind(other, row, row + cx) + 1 or row
+        right = todo.find(other, row + cx, row + w)
+        if right < 0:
+            right = row + w
+        length = right - left
+        todo[left:right] = bytes([other]) * length
+        painter.fillRect(QRect(left - row, cy, length, 1), color)
 
-        target = get_pixel(self._start_x, self._start_y)
-
-        if target == self._fill_color:
-            self.finished.emit(self._image)
-            return
-
-        stack = [(self._start_x, self._start_y)]
-        total_pixels = w * h
-
-        while stack and not self._cancelled:
-            cx, cy = stack.pop()
-            if cx < 0 or cx >= w or cy < 0 or cy >= h:
+        for ny in (cy - 1, cy + 1):
+            if not 0 <= ny < h:
                 continue
-
-            current = get_pixel(cx, cy)
-            if not self._pixel_equal(current, target):
-                continue
-
-            set_pixel(cx, cy, self._fill_color)
-
-            stack.append((cx + 1, cy))
-            stack.append((cx - 1, cy))
-            stack.append((cx, cy + 1))
-            stack.append((cx, cy - 1))
-
-        if not self._cancelled:
-            result = QImage(
-                data, w, h, bpl, QImage.Format.Format_ARGB32
-            )
-            self.finished.emit(result)
-
-    def _pixel_equal(self, a: int, b: int) -> bool:
-        if self._tolerance == 0:
-            return a == b
-        ra = a & 0xFF
-        ga = (a >> 8) & 0xFF
-        ba = (a >> 16) & 0xFF
-        rb = b & 0xFF
-        gb = (b >> 8) & 0xFF
-        bb = (b >> 16) & 0xFF
-        return (
-            abs(ra - rb) <= self._tolerance
-            and abs(ga - gb) <= self._tolerance
-            and abs(ba - bb) <= self._tolerance
-        )
+            offset = (ny - cy) * stride
+            pos, end = left + offset, right + offset
+            while (pos := todo.find(wanted, pos, end)) >= 0:
+                stack.append((pos - ny * stride, ny))
+                pos = todo.find(other, pos, end)
+                if pos < 0:
+                    break
+    painter.end()
+    return result
 
 
 class FillTool(BaseTool):
-    def __init__(self, canvas_widget):
-        super().__init__(canvas_widget)
-        self._worker: FloodFillWorker | None = None
-
     def name(self) -> str:
         return "Fill"
 
@@ -97,34 +68,13 @@ class FillTool(BaseTool):
 
     def mouse_press_event(self, event: QMouseEvent) -> None:
         super().mouse_press_event(event)
-        if event.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+        if event.button() == Qt.MouseButton.LeftButton:
+            color = QColor(self.canvas.color1)
+        elif event.button() == Qt.MouseButton.RightButton:
+            color = QColor(self.canvas.color2)
+        else:
             return
-
-        pos = self.canvas.map_scene_to_image(event.position().toPoint())
-        color = (
-            QColor(self.canvas.color2)
-            if event.button() == Qt.MouseButton.RightButton
-            else QColor(self.canvas.color1)
-        )
-
-        self._start_fill(pos.x(), pos.y(), color)
-
-    def _start_fill(self, x: int, y: int, color: QColor) -> None:
-        if x < 0 or x >= self.canvas.image().width() or y < 0 or y >= self.canvas.image().height():
-            return
-
-        source = self.canvas.image().pixelColor(x, y)
-        if source == color:
-            return
-
-        if self._worker and self._worker.isRunning():
-            self._worker.cancel()
-            self._worker.wait()
-
-        image = self.canvas.image().copy()
-        self._worker = FloodFillWorker(image, x, y, color)
-        self._worker.finished.connect(self._on_fill_finished)
-        self._worker.start()
-
-    def _on_fill_finished(self, result: QImage) -> None:
-        self.canvas.apply_image(result)
+        pos = self._current_pos
+        result = flood_fill(self.canvas.image(), pos.x(), pos.y(), color)
+        if result is not None:
+            self.canvas.apply_image(result)

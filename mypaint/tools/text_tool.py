@@ -1,3 +1,6 @@
+import math
+from dataclasses import dataclass, replace
+
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
@@ -12,17 +15,47 @@ from PySide6.QtGui import (
     QTextCharFormat,
     QTextCursor,
     QTextDocument,
+    QTextOption,
 )
 
-from .base_tool import BaseTool
+from .base_tool import ACCENT, HANDLE_CURSORS, BaseTool, handle_points
 
-HANDLE_SIZE = 8
-HANDLE_HALF = HANDLE_SIZE // 2
-MIN_BOX_SIZE = 30
+CLICK_SIZE = 5  # a smaller drag counts as a click
+MIN_WIDTH = 30
+DRAG_THRESHOLD = 3  # screen pixels
+
+_Move = QTextCursor.MoveOperation
+CARET_KEYS = {
+    Qt.Key.Key_Left: (_Move.Left, _Move.WordLeft),
+    Qt.Key.Key_Right: (_Move.Right, _Move.WordRight),
+    Qt.Key.Key_Up: (_Move.Up, _Move.Up),
+    Qt.Key.Key_Down: (_Move.Down, _Move.Down),
+    Qt.Key.Key_Home: (_Move.StartOfLine, _Move.Start),
+    Qt.Key.Key_End: (_Move.EndOfLine, _Move.End),
+}
+
+
+@dataclass(frozen=True)
+class CharStyle:
+    size: int
+    bold: bool
+    italic: bool
+    underline: bool
+    strikeout: bool
+    color: int
+
+    def to_format(self) -> QTextCharFormat:
+        fmt = QTextCharFormat()
+        fmt.setFontPointSize(float(self.size))
+        fmt.setFontWeight(QFont.Weight.Bold if self.bold else QFont.Weight.Normal)
+        fmt.setFontItalic(self.italic)
+        fmt.setFontUnderline(self.underline)
+        fmt.setFontStrikeOut(self.strikeout)
+        fmt.setForeground(QBrush(QColor.fromRgba(self.color)))
+        return fmt
 
 
 class TextTool(BaseTool):
-    text_editing = Signal(str)
     editing_started = Signal()
     editing_finished = Signal()
 
@@ -37,74 +70,81 @@ class TextTool(BaseTool):
         self._editing = False
         self._rect = QRectF()
         self._text = ""
+        self._styles: list[CharStyle] = []  # one per character of _text
+        self._cursor_pos = 0
+        self._all_selected = False
+        self._history: list[tuple[str, list[CharStyle], int]] = []
+        self._future: list[tuple[str, list[CharStyle], int]] = []
+
         self._font = QFont("Sans", 12)
         self._bold = False
         self._italic = False
         self._underline = False
         self._strikeout = False
-        self._char_bold: list[bool] = []
-        self._char_italic: list[bool] = []
-        self._char_underline: list[bool] = []
-        self._char_strikeout: list[bool] = []
-        self._char_color: list[QColor] = []
-        self._char_size: list[int] = []
-        self._text_color = QColor(0, 0, 0)
         self._background_mode = "transparent"
-        self._background_color = QColor(255, 255, 255)
-        self._cursor_pos = 0
+
         self._resize_handle = -1
-        self._drag_offset = QPointF()
+        self._press_pos = QPointF()
+        self._press_rect = QRectF()
+        self._dragged = False
 
     def name(self) -> str:
         return "Text"
 
     def cursor(self) -> QCursor:
-        if self._editing:
-            return QCursor(Qt.CursorShape.IBeamCursor)
         return QCursor(Qt.CursorShape.IBeamCursor)
 
-    def _make_font(self) -> QFont:
-        f = QFont(self._font)
-        f.setBold(self._bold)
-        f.setItalic(self._italic)
-        f.setUnderline(self._underline)
-        f.setStrikeOut(self._strikeout)
-        return f
+    # --- Settings ------------------------------------------------------------------------
+
+    def font(self) -> QFont:
+        return QFont(self._font)
 
     def set_font(self, font: QFont) -> None:
+        resized = font.pointSize() != self._font.pointSize()
         self._font = QFont(font)
-        self._font.setBold(self._bold)
-        self._font.setItalic(self._italic)
-        self._font.setUnderline(self._underline)
-        self._font.setStrikeOut(self._strikeout)
-
-    def set_size(self, size: int) -> None:
-        self._font.setPointSize(max(1, size))
-
-    def current_size(self) -> int:
-        return self._font.pointSize()
+        if resized:
+            self._restyle(size=max(1, font.pointSize()))
+        self._text_changed()
 
     def set_bold(self, bold: bool) -> None:
         self._bold = bold
+        self._restyle(bold=bold)
 
     def set_italic(self, italic: bool) -> None:
         self._italic = italic
+        self._restyle(italic=italic)
 
     def set_underline(self, underline: bool) -> None:
         self._underline = underline
+        self._restyle(underline=underline)
 
     def set_strikeout(self, strikeout: bool) -> None:
         self._strikeout = strikeout
-
-    def set_text_color(self, color: QColor) -> None:
-        self._text_color = QColor(color)
+        self._restyle(strikeout=strikeout)
 
     def set_background_mode(self, mode: str) -> None:
         self._background_mode = mode
+        self.canvas.update_selection_overlay()
 
-    def set_text(self, text: str) -> None:
-        self._text = text
-        self._cursor_pos = len(text)
+    def _restyle(self, **changes) -> None:
+        """Change the selected text. Without a selection only new text gets the new style."""
+        if self._all_selected:
+            self._remember()
+            self._styles = [replace(style, **changes) for style in self._styles]
+            self._text_changed()
+
+    def _style(self) -> CharStyle:
+        """Style given to newly typed characters."""
+        return CharStyle(
+            max(1, self._font.pointSize()),
+            self._bold,
+            self._italic,
+            self._underline,
+            self._strikeout,
+            self.canvas.color1.rgba(),
+        )
+
+    # --- Editing state -------------------------------------------------------------------
 
     def text(self) -> str:
         return self._text
@@ -112,363 +152,304 @@ class TextTool(BaseTool):
     def is_editing(self) -> bool:
         return self._editing
 
-    def _apply_char_formats(self, doc: QTextDocument) -> None:
-        cursor = QTextCursor(doc)
-        for i, ch in enumerate(self._text):
-            cursor.setPosition(i)
-            cursor.movePosition(QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.KeepAnchor)
-            fmt = QTextCharFormat()
-            if i < len(self._char_color):
-                fmt.setForeground(QBrush(self._char_color[i]))
-            else:
-                fmt.setForeground(QBrush(self.canvas.color1))
-            if i < len(self._char_size):
-                fmt.setFontPointSize(float(self._char_size[i]))
-            if i < len(self._char_bold) and self._char_bold[i]:
-                fmt.setFontWeight(QFont.Weight.Bold)
-            if i < len(self._char_italic) and self._char_italic[i]:
-                fmt.setFontItalic(True)
-            if i < len(self._char_underline) and self._char_underline[i]:
-                fmt.setFontUnderline(True)
-            if i < len(self._char_strikeout) and self._char_strikeout[i]:
-                fmt.setFontStrikeOut(True)
-            cursor.mergeCharFormat(fmt)
-
-    def commit(self) -> None:
-        if not self._editing or not self._rect.isValid() or not self._text:
-            self._cancel()
-            return
-
-        painter = QPainter(self.canvas.preview_pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
-        if self._background_mode == "opaque":
-            painter.fillRect(self._rect, self._background_color)
-
-        font = self._make_font()
-        painter.setFont(font)
-
-        doc = QTextDocument(self._text)
-        doc.setDefaultFont(font)
-        doc.setTextWidth(max(self._rect.width(), 1))
-        self._apply_char_formats(doc)
-
-        painter.save()
-        painter.translate(self._rect.topLeft())
-        clip = QRectF(0, 0, self._rect.width(), self._rect.height())
-        painter.setClipRect(clip)
-        doc.drawContents(painter)
-        painter.restore()
-        painter.end()
-
-        self.canvas.commit_drawing()
+    def commit_pending(self) -> None:
+        if self._editing and self._text:
+            painter = QPainter(self.canvas.preview_pixmap)
+            self.paint_overlay(painter)
+            painter.end()
+            self.canvas.commit_drawing()
         self._cancel()
 
+    def undo_pending(self) -> bool:
+        if self._history:
+            self._future.append((self._text, self._styles, self._cursor_pos))
+            self._text, self._styles, self._cursor_pos = self._history.pop()
+            self._all_selected = False
+            return True
+        pending = self._editing
+        self._cancel()
+        return pending
+
+    def redo_pending(self) -> bool:
+        if self._future:
+            self._history.append((self._text, self._styles, self._cursor_pos))
+            self._text, self._styles, self._cursor_pos = self._future.pop()
+            self._all_selected = False
+            self._text_changed()
+        return self._editing
+
+    def _remember(self) -> None:
+        self._history.append((self._text, list(self._styles), self._cursor_pos))
+        self._future = []
+
+    def select_all(self) -> None:
+        self._all_selected = bool(self._text)
+        self.canvas.update_selection_overlay()
+
+    def cut_text(self) -> str:
+        """Remove and return all text."""
+        text = self._text
+        if text:
+            self._replace(0, len(text), "")
+        return text
+
     def _cancel(self) -> None:
+        was_editing = self._editing
         self._editing = False
         self._mode = self.MODE_NONE
         self._rect = QRectF()
         self._text = ""
+        self._styles = []
         self._cursor_pos = 0
-        self._char_bold.clear()
-        self._char_italic.clear()
-        self._char_underline.clear()
-        self._char_strikeout.clear()
-        self._char_color.clear()
-        self._char_size.clear()
+        self._history = []
+        self._future = []
+        self._all_selected = False
         self._resize_handle = -1
-        self.canvas.update_preview()
-        self.editing_finished.emit()
+        self.canvas.update_selection_overlay()
+        if was_editing:
+            self.editing_finished.emit()
 
-    def _get_handles(self) -> list[tuple[QPointF, int]]:
-        r = self._rect
-        return [
-            (r.topLeft(), 0),
-            (r.topRight(), 1),
-            (r.bottomRight(), 2),
-            (r.bottomLeft(), 3),
-            (QPointF(r.center().x(), r.top()), 4),
-            (QPointF(r.right(), r.center().y()), 5),
-            (QPointF(r.center().x(), r.bottom()), 6),
-            (QPointF(r.left(), r.center().y()), 7),
-        ]
+    def _start_editing(self) -> None:
+        self._editing = True
+        self.editing_started.emit()
 
-    def _handle_at(self, pos: QPointF) -> int:
-        for pt, idx in self._get_handles():
-            hr = QRectF(pt.x() - HANDLE_HALF, pt.y() - HANDLE_HALF, HANDLE_SIZE, HANDLE_SIZE)
-            if hr.contains(pos):
-                return idx
-        return -1
+    def _replace(self, start: int, end: int, text: str) -> None:
+        """Replace characters start..end and put the caret after the new text."""
+        self._remember()
+        self._all_selected = False
+        self._text = self._text[:start] + text + self._text[end:]
+        self._styles[start:end] = [self._style()] * len(text)
+        self._cursor_pos = start + len(text)
+        self._text_changed()
 
-    def _rect_from_handle(self, handle: int, delta: QPointF) -> QRectF:
-        r = QRectF(self._rect)
-        if handle == 0:
-            r.setTopLeft(r.topLeft() + delta)
-        elif handle == 1:
-            r.setTopRight(r.topRight() + delta)
-        elif handle == 2:
-            r.setBottomRight(r.bottomRight() + delta)
-        elif handle == 3:
-            r.setBottomLeft(r.bottomLeft() + delta)
-        elif handle == 4:
-            r.setTop(r.top() + delta.y())
-        elif handle == 5:
-            r.setRight(r.right() + delta.x())
-        elif handle == 6:
-            r.setBottom(r.bottom() + delta.y())
-        elif handle == 7:
-            r.setLeft(r.left() + delta.x())
-        return r.normalized()
+    def insert_text(self, text: str) -> None:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if self._editing and text:
+            start, end = self._cursor_pos, self._cursor_pos
+            if self._all_selected:
+                start, end = 0, len(self._text)
+            self._replace(start, end, text)
 
-    def _cursor_for_handle(self, handle: int) -> QCursor:
-        cursors = {
-            0: Qt.CursorShape.SizeFDiagCursor,
-            1: Qt.CursorShape.SizeBDiagCursor,
-            2: Qt.CursorShape.SizeFDiagCursor,
-            3: Qt.CursorShape.SizeBDiagCursor,
-            4: Qt.CursorShape.SizeVerCursor,
-            5: Qt.CursorShape.SizeHorCursor,
-            6: Qt.CursorShape.SizeVerCursor,
-            7: Qt.CursorShape.SizeHorCursor,
-        }
-        return QCursor(cursors.get(handle, Qt.CursorShape.ArrowCursor))
+    def _text_changed(self) -> None:
+        """Grow the box when the text no longer fits, instead of cutting it off."""
+        if self._editing:
+            self._rect.setHeight(max(self._rect.height(), self._needed_height()))
+        self.canvas.update_selection_overlay()
 
-    def _caret_rect(self, doc: QTextDocument) -> QRectF:
+    def _needed_height(self) -> int:
+        return math.ceil(self._document().size().height())
+
+    def _resize_box(self, delta: QPointF) -> None:
+        """Drag a handle. Stops where the text would no longer fit; the other side stays put."""
+        handle, r = self._resize_handle, QRectF(self._press_rect)
+        if handle in (0, 3, 7):
+            r.setLeft(min(r.left() + delta.x(), r.right() - MIN_WIDTH))
+        elif handle in (1, 2, 5):
+            r.setRight(max(r.right() + delta.x(), r.left() + MIN_WIDTH))
+        self._rect = r  # the needed height depends on the width
+        needed = self._needed_height()
+        if handle in (0, 1, 4):
+            r.setTop(min(r.top() + delta.y(), r.bottom() - needed))
+        else:
+            dy = delta.y() if handle in (2, 3, 6) else 0
+            r.setBottom(max(r.bottom() + dy, r.top() + needed))
+        self._rect = r
+        self.canvas.update_selection_overlay()
+
+    # --- Layout --------------------------------------------------------------------------
+
+    def _document(self) -> QTextDocument:
+        doc = QTextDocument()
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        doc.setDefaultTextOption(option)
+        doc.setDefaultFont(self._font)
+        doc.setTextWidth(max(self._rect.width(), 1))
         cursor = QTextCursor(doc)
-        cursor.setPosition(self._cursor_pos)
+        start = 0
+        for i in range(1, len(self._text) + 1):
+            if i == len(self._text) or self._styles[i] != self._styles[start]:
+                cursor.insertText(self._text[start:i], self._styles[start].to_format())
+                start = i
+        return doc
+
+    # Qt counts UTF-16 units, so characters such as emoji take two positions there.
+
+    def _doc_position(self) -> int:
+        return len(self._text[: self._cursor_pos].encode("utf-16-le")) // 2
+
+    def _set_doc_position(self, position: int) -> None:
+        before = self._text.encode("utf-16-le")[: position * 2]
+        self._cursor_pos = len(before.decode("utf-16-le", "ignore"))
+
+    def _move_caret(self, operation: QTextCursor.MoveOperation) -> None:
+        doc = self._document()
+        doc.size()  # moving by line needs the layout
+        cursor = QTextCursor(doc)
+        cursor.setPosition(self._doc_position())
+        cursor.movePosition(operation)
+        self._set_doc_position(cursor.position())
+
+    def _caret_line(self) -> tuple[QPointF, QPointF]:
+        doc = self._document()
+        doc.size()
+        cursor = QTextCursor(doc)
+        cursor.setPosition(self._doc_position())
         block = cursor.block()
-        block_layout = block.layout()
-        block_rect = doc.documentLayout().blockBoundingRect(block)
-        pos_in_block = self._cursor_pos - block.position()
-        line = block_layout.lineForTextPosition(pos_in_block)
+        in_block = cursor.position() - block.position()
+        origin = self._rect.topLeft() + doc.documentLayout().blockBoundingRect(block).topLeft()
+        line = block.layout().lineForTextPosition(in_block)
+        if not line.isValid():
+            return origin, origin + QPointF(0, QFontMetrics(self._font).height())
+        x = line.cursorToX(in_block)
+        if isinstance(x, (tuple, list)):
+            x = x[0]
+        top = origin + QPointF(x, line.y())
+        return top, top + QPointF(0, line.height())
 
-        if line.isValid():
-            cursor_x, _ = line.cursorToX(pos_in_block)
-            line_rect = line.rect()
-            return QRectF(
-                self._rect.x() + cursor_x + 1,
-                self._rect.y() + block_rect.y() + line_rect.y(),
-                1,
-                line_rect.height(),
-            )
+    # --- Input ---------------------------------------------------------------------------
 
-        return QRectF(self._rect.x(), self._rect.y(), 1, block_rect.height())
+    def has_handle_at(self, event: QMouseEvent) -> bool:
+        return self._editing and self._rect_handle_at(self._rect, event) >= 0
 
     def mouse_press_event(self, event: QMouseEvent) -> None:
         super().mouse_press_event(event)
         if event.button() != Qt.MouseButton.LeftButton:
             return
-
-        pos = QPointF(self.canvas.map_scene_to_image(event.position().toPoint()))
+        pos = QPointF(self._current_pos)
+        self._press_pos = pos
+        self._press_rect = QRectF(self._rect)
+        self._dragged = False
 
         if self._editing:
-            handle = self._handle_at(pos)
-            if handle >= 0:
+            self._resize_handle = self._rect_handle_at(self._rect, event)
+            if self._resize_handle >= 0:
                 self._mode = self.MODE_RESIZE
-                self._resize_handle = handle
-                self._drag_offset = QPointF()
-                return
-
-            if self._rect.contains(pos):
+            elif self._rect.contains(pos):
                 self._mode = self.MODE_MOVE
-                self._drag_offset = QPointF(
-                    pos.x() - self._rect.x(),
-                    pos.y() - self._rect.y(),
-                )
-                return
-
-            self.commit()
+            else:
+                self.commit_pending()
             return
 
-        self._start_pos = QPointF(pos)
         self._mode = self.MODE_CREATE
+        self._rect = QRectF(pos, pos)
 
     def mouse_move_event(self, event: QMouseEvent) -> None:
         super().mouse_move_event(event)
-        pos = QPointF(self.canvas.map_scene_to_image(event.position().toPoint()))
+        pos = QPointF(self._current_pos)
+        delta = pos - self._press_pos
 
-        if self._mode == self.MODE_CREATE and self._start_pos:
-            self._rect = QRectF(self._start_pos, pos).normalized()
-            self.canvas.update_preview()
-            return
-
-        if self._mode == self.MODE_RESIZE and self._resize_handle >= 0:
-            if self._drag_offset.isNull():
-                self._drag_offset = pos
-            else:
-                d = pos - self._drag_offset
-                self._rect = self._rect_from_handle(self._resize_handle, d)
-                self._drag_offset = pos
-                self.canvas.update_preview()
-            return
-
-        if self._mode == self.MODE_MOVE:
-            r = QRectF(self._rect)
-            r.moveTopLeft(
-                QPointF(
-                    pos.x() - self._drag_offset.x(),
-                    pos.y() - self._drag_offset.y(),
-                )
-            )
-            self._rect = r
-            self.canvas.update_preview()
-            return
-
-        if self._editing:
-            handle = self._handle_at(pos)
+        if self._mode == self.MODE_CREATE:
+            self._rect = QRectF(self._press_pos, pos).normalized()
+        elif self._mode == self.MODE_RESIZE:
+            self._resize_box(delta)
+        elif self._mode == self.MODE_MOVE:
+            if delta.manhattanLength() > DRAG_THRESHOLD * self.canvas.pixel_size():
+                self._dragged = True
+            if self._dragged:
+                self._rect = self._press_rect.translated(delta)
+                self.canvas.update_selection_overlay()
+        elif self._editing:
+            handle = self._rect_handle_at(self._rect, event)
             if handle >= 0:
-                self.canvas.setCursor(self._cursor_for_handle(handle))
-            elif self._rect.contains(pos):
-                self.canvas.setCursor(Qt.CursorShape.SizeAllCursor)
+                self.canvas.setCursor(HANDLE_CURSORS[handle])
             else:
                 self.canvas.setCursor(self.cursor())
 
     def mouse_release_event(self, event: QMouseEvent) -> None:
+        super().mouse_release_event(event)
         if event.button() != Qt.MouseButton.LeftButton:
             return
+        mode, self._mode = self._mode, self.MODE_NONE
+        self._resize_handle = -1
 
-        if self._mode == self.MODE_CREATE:
-            self._mode = self.MODE_NONE
-            if self._rect.width() > 5 and self._rect.height() > 5:
-                self._editing = True
-                self._text = ""
-                self._cursor_pos = 0
-                self.editing_started.emit()
-            else:
-                fm = QFontMetrics(self._make_font())
-                w = max(fm.averageCharWidth() * 20, 100)
-                h = max(fm.height() * 2, 40)
-                if self._start_pos:
-                    self._rect = QRectF(
-                        self._start_pos.x(),
-                        self._start_pos.y(),
-                        w,
-                        h,
-                    )
-                self._editing = True
-                self._text = ""
-                self._cursor_pos = 0
-                self.editing_started.emit()
-            self.canvas.update_preview()
-            return
+        if mode == self.MODE_CREATE:
+            if self._rect.width() <= CLICK_SIZE or self._rect.height() <= CLICK_SIZE:
+                fm = QFontMetrics(self._font)
+                width = max(fm.averageCharWidth() * 20, 100)
+                # Wrap at the edge of the picture instead of writing past it
+                room = self.canvas.image().width() - self._press_pos.x()
+                width = min(width, max(room, MIN_WIDTH))
+                height = max(fm.height() * 2, 40)
+                self._rect = QRectF(self._press_pos.x(), self._press_pos.y(), width, height)
+            self._rect.setWidth(max(self._rect.width(), MIN_WIDTH))
+            self._start_editing()
+            self._text_changed()
+        elif mode == self.MODE_MOVE and not self._dragged:
+            # A plain click inside the box places the caret
+            doc = self._document()
+            doc.size()
+            hit = doc.documentLayout().hitTest(
+                self._press_pos - self._rect.topLeft(), Qt.HitTestAccuracy.FuzzyHit
+            )
+            self._set_doc_position(max(0, hit))
+            self._all_selected = False
 
-        if self._mode in (self.MODE_MOVE, self.MODE_RESIZE):
-            self._mode = self.MODE_NONE
-            self._resize_handle = -1
-            self._drag_offset = QPointF()
-            return
+    def overrides_shortcut(self, event: QKeyEvent) -> bool:
+        return self._editing and event.key() == Qt.Key.Key_Delete
 
-    def _insert_char_format(self, pos: int, count: int = 1) -> None:
-        attrs = (self._bold, self._italic, self._underline, self._strikeout)
-        for _ in range(count):
-            self._char_bold.insert(pos, attrs[0])
-            self._char_italic.insert(pos, attrs[1])
-            self._char_underline.insert(pos, attrs[2])
-            self._char_strikeout.insert(pos, attrs[3])
-            self._char_color.insert(pos, QColor(self.canvas.color1))
-            self._char_size.insert(pos, self._font.pointSize())
+    def captures_tab(self) -> bool:
+        return self._editing
 
-    def _remove_char_format(self, pos: int, count: int = 1) -> None:
-        for _ in range(count):
-            if pos < len(self._char_bold):
-                del self._char_bold[pos]
-                del self._char_italic[pos]
-                del self._char_underline[pos]
-                del self._char_strikeout[pos]
-                if pos < len(self._char_color):
-                    del self._char_color[pos]
-                if pos < len(self._char_size):
-                    del self._char_size[pos]
+    def has_pending(self) -> bool:
+        return bool(self._text)
 
     def key_press_event(self, event: QKeyEvent) -> None:
         if not self._editing:
-            if event.key() == Qt.Key.Key_Escape:
-                self._cancel()
-                event.accept()
             return
-
-        if event.key() == Qt.Key.Key_Return or event.key() == Qt.Key.Key_Enter:
-            self._text += "\n"
-            self._insert_char_format(len(self._text) - 1)
-            self._cursor_pos = len(self._text)
-        elif event.key() == Qt.Key.Key_Backspace:
-            if self._cursor_pos > 0:
-                self._remove_char_format(self._cursor_pos - 1)
-                self._text = self._text[: self._cursor_pos - 1] + self._text[self._cursor_pos :]
-                self._cursor_pos -= 1
-        elif event.key() == Qt.Key.Key_Delete:
-            if self._cursor_pos < len(self._text):
-                self._remove_char_format(self._cursor_pos)
-                self._text = self._text[: self._cursor_pos] + self._text[self._cursor_pos + 1 :]
-        elif event.key() == Qt.Key.Key_Left:
-            self._cursor_pos = max(0, self._cursor_pos - 1)
-        elif event.key() == Qt.Key.Key_Right:
-            self._cursor_pos = min(len(self._text), self._cursor_pos + 1)
-        elif event.key() == Qt.Key.Key_Escape:
-            self._cancel()
-            return
-        elif event.key() == Qt.Key.Key_Home:
-            self._cursor_pos = 0
-        elif event.key() == Qt.Key.Key_End:
-            self._cursor_pos = len(self._text)
-        elif event.text() and event.text()[0].isprintable():
-            self._text = (
-                self._text[: self._cursor_pos] + event.text() + self._text[self._cursor_pos :]
-            )
-            self._insert_char_format(self._cursor_pos, len(event.text()))
-            self._cursor_pos += len(event.text())
-        else:
-            return
-
         event.accept()
-        self.canvas.update_preview()
+        key = event.key()
+        ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        pos = self._cursor_pos
+
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.insert_text("\n")
+        elif key == Qt.Key.Key_Tab:
+            self.insert_text("\t")
+        elif self._all_selected and key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+            self.cut_text()
+        elif key == Qt.Key.Key_Backspace:
+            if pos > 0:
+                self._replace(pos - 1, pos, "")
+        elif key == Qt.Key.Key_Delete:
+            if pos < len(self._text):
+                self._replace(pos, pos + 1, "")
+        elif key == Qt.Key.Key_Escape:
+            self._cancel()
+        elif key in CARET_KEYS:
+            self._all_selected = False
+            self._move_caret(CARET_KEYS[key][ctrl])
+        elif event.text() and event.text().isprintable():
+            self.insert_text(event.text())
+        else:
+            event.ignore()
+
+    # --- Painting ------------------------------------------------------------------------
+
+    def has_overlay(self) -> bool:
+        return self._editing
 
     def paint_overlay(self, painter: QPainter) -> None:
-        if self._mode == self.MODE_CREATE and self._rect.isValid():
-            painter.setPen(QPen(QColor(0, 120, 255), 1, Qt.PenStyle.DashLine))
-            painter.setBrush(QBrush(QColor(0, 120, 255, 20)))
-            painter.drawRect(self._rect)
-            return
-
-        if not self._editing or not self._rect.isValid():
-            return
-
-        r = self._rect
-
-        painter.setPen(QPen(QColor(0, 120, 255), 1, Qt.PenStyle.DashLine))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(r)
-
-        for pt, _ in self._get_handles():
-            hr = QRectF(pt.x() - HANDLE_HALF, pt.y() - HANDLE_HALF, HANDLE_SIZE, HANDLE_SIZE)
-            painter.fillRect(hr, QColor(255, 255, 255))
-            painter.setPen(QPen(QColor(0, 120, 255), 1))
-            painter.drawRect(hr)
-
-        font = self._make_font()
-        painter.setFont(font)
-
-        doc = QTextDocument(self._text)
-        doc.setDefaultFont(font)
-        doc.setTextWidth(max(r.width(), 1))
-        self._apply_char_formats(doc)
-
+        if self._background_mode == "opaque":
+            painter.fillRect(self._rect, self.canvas.color2)
         painter.save()
-        painter.translate(r.topLeft())
-        clip = QRectF(0, 0, r.width(), r.height())
-        painter.setClipRect(clip)
-        doc.drawContents(painter)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.translate(self._rect.topLeft())
+        painter.setClipRect(QRectF(0, 0, self._rect.width(), self._rect.height()))
+        self._document().drawContents(painter)
         painter.restore()
 
-        caret = self._caret_rect(doc)
-        if self._cursor_pos <= len(self._text):
-            painter.setPen(QPen(self.canvas.color1))
-            painter.drawLine(
-                QPointF(caret.x(), caret.y()),
-                QPointF(caret.x(), caret.y() + caret.height()),
-            )
-
-    def deactivate(self) -> None:
-        if self._editing:
-            self.commit()
-        super().deactivate()
+    def paint_decorations(self, painter: QPainter, px: float) -> None:
+        if self._mode == self.MODE_CREATE:
+            self._paint_frame(painter, self._rect)
+        elif self._editing:
+            self._paint_frame(painter, self._rect)
+            self._paint_handles(painter, handle_points(self._rect, px).values(), px)
+            if self._all_selected:
+                highlight = QColor(ACCENT)
+                highlight.setAlpha(70)
+                painter.fillRect(self._rect, highlight)
+            # Inverts what is below, so the caret shows on any background
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Difference)
+            painter.setPen(QPen(Qt.GlobalColor.white, 0))
+            painter.drawLine(*self._caret_line())

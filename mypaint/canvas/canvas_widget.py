@@ -1,11 +1,6 @@
-from PySide6.QtCore import (
-    QPoint,
-    QPointF,
-    QRect,
-    QRectF,
-    Qt,
-    Signal,
-)
+import math
+
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -19,25 +14,32 @@ from PySide6.QtGui import (
     QTransform,
     QWheelEvent,
 )
-from PySide6.QtWidgets import (
-    QGraphicsPixmapItem,
-    QGraphicsRectItem,
-    QGraphicsScene,
-    QGraphicsView,
-)
+from PySide6.QtWidgets import QFrame, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView
 
 from mypaint.canvas.image_buffer import ImageBuffer
 from mypaint.canvas.undo_manager import UndoManager
+from mypaint.services.file_service import can_open
 from mypaint.services.theme_service import ThemeService
 
-ZOOM_LEVELS = [25, 50, 100, 200, 400, 800, 1600, 3200]
+ZOOM_LEVELS = [10, 25, 50, 100, 200, 400, 800, 1600, 3200]
+PIXEL_GRID_ZOOM = 800
+WHEEL_NOTCH = 120
+
+# Screen pixels
+CANVAS_HANDLE_SIZE = 8
+CANVAS_HANDLE_GAP = 6
+CANVAS_HANDLE_REACH = 3  # extra room around a handle that still grabs it
+CANVAS_MARGIN = 18
 
 
 class CanvasWidget(QGraphicsView):
     color1_changed = Signal(QColor)
     color2_changed = Signal(QColor)
-    status_coords = Signal(int, int, int, int, int, int, float)
+    status_coords = Signal(int, int, int, int)  # x, y, selection width, selection height
     zoom_changed = Signal(float)
+    image_changed = Signal()  # pixels, size, file path or saved state changed
+    view_changed = Signal()  # scrolled, zoomed or resized
+    file_dropped = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -52,18 +54,10 @@ class CanvasWidget(QGraphicsView):
         self._image_item.setZValue(0)
         self._scene.addItem(self._image_item)
 
-        self._preview_pixmap = QPixmap(800, 600)
-        self._preview_pixmap.fill(Qt.GlobalColor.transparent)
+        self._preview_pixmap = QPixmap()
         self._preview_item = QGraphicsPixmapItem()
-        self._preview_item.setPixmap(self._preview_pixmap)
         self._preview_item.setZValue(2)
         self._scene.addItem(self._preview_item)
-
-        self._border_item = QGraphicsRectItem()
-        self._border_item.setZValue(1)
-        self._border_item.setPen(QPen(QColor(80, 80, 80), 2))
-        self._border_item.setBrush(Qt.BrushStyle.NoBrush)
-        self._scene.addItem(self._border_item)
 
         self._selection_overlay_item = QGraphicsPixmapItem()
         self._selection_overlay_item.setZValue(3)
@@ -71,43 +65,39 @@ class CanvasWidget(QGraphicsView):
 
         self._color1 = QColor(0, 0, 0)
         self._color2 = QColor(255, 255, 255)
-        self._tool_size = 1
-        self._zoom_level = 100
-        self._show_pixel_grid = False
+        self._zoom_level = 100.0
         self._fit_to_window = False
         self._file_path: str | None = None
-        self._dirty = False
 
         self._theme = ThemeService()
         self._panning = False
         self._pan_start = QPoint()
+        self._status_pos = QPoint()
+        self._mouse_pos: QPointF | None = None  # viewport position, None when outside
+        self._wheel_delta = 0
 
         self._active_tool = None
         self._tools: dict[str, object] = {}
 
-        # Resize handles (canvas edge nubs)
-        self._resize_handle_size = 8.0
+        # Canvas edge handles
         self._resize_hover: str | None = None
-        self._resize_dragging = False
         self._resize_drag_handle: str | None = None
-        self._resize_drag_start_scene = QPointF()
+        self._resize_drag_start = QPointF()
         self._resize_preview_rect: QRect | None = None
-        self._update_resize_handles()
 
         self.setup_view()
-
-        self._undo.push_state(self._buffer.image)
-        self.update_image_item()
+        self._image_replaced()
 
     def setup_view(self) -> None:
+        self.setFrameShape(QFrame.Shape.NoFrame)
         self.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        # set_zoom() does its own anchoring
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate)
         self.setOptimizationFlag(QGraphicsView.OptimizationFlag.DontAdjustForAntialiasing, True)
-        self.setOptimizationFlag(QGraphicsView.OptimizationFlag.DontSavePainterState, True)
 
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
@@ -119,46 +109,9 @@ class CanvasWidget(QGraphicsView):
         self.update_background()
 
     def update_background(self) -> None:
-        color = self._theme.workspace_color()
-        self.setBackgroundBrush(QBrush(color))
+        self.setBackgroundBrush(QBrush(self._theme.workspace_color()))
 
-    def _update_resize_handles(self) -> None:
-        w = float(self._buffer.width())
-        h = float(self._buffer.height())
-        half = self._resize_handle_size / 2.0
-        self._resize_handles: list[tuple[str, QRectF]] = []
-        edges: list[tuple[str, float, float]] = [
-            ("top", w / 2.0, 0.0),
-            ("bottom", w / 2.0, h),
-            ("left", 0.0, h / 2.0),
-            ("right", w, h / 2.0),
-        ]
-        for name, cx, cy in edges:
-            r = QRectF(cx - half, cy - half, self._resize_handle_size, self._resize_handle_size)
-            self._resize_handles.append((name, r))
-
-    def _resize_handle_at(self, scene_pos: QPointF) -> str | None:
-        for name, rect in self._resize_handles:
-            if rect.contains(scene_pos):
-                return name
-        return None
-
-    def _do_resize_to(self, new_rect: QRect) -> None:
-        old_rect = QRect(0, 0, self._buffer.width(), self._buffer.height())
-        if new_rect == old_rect:
-            return
-        if new_rect.isEmpty():
-            return
-        self._undo.push_state(self._buffer.image.copy())
-        union = old_rect.united(new_rect)
-        if union != old_rect:
-            self._buffer.expand_to_rect(union, QColor(Qt.GlobalColor.white))
-        if new_rect != union:
-            self._buffer.crop(new_rect)
-        self._resize_preview(new_rect.width(), new_rect.height())
-        self._update_resize_handles()
-        self.update_image_item()
-        self._dirty = True
+    # --- Tools ---------------------------------------------------------------------------
 
     def register_tool(self, name: str, tool) -> None:
         self._tools[name] = tool
@@ -169,7 +122,21 @@ class CanvasWidget(QGraphicsView):
         self._active_tool = self._tools.get(name)
         if self._active_tool:
             self._active_tool.activate()
+        self.update_selection_overlay()
+
+    def active_tool(self):
+        return self._active_tool
+
+    def commit_pending(self) -> None:
+        """Make the image match what is on screen (floating shapes, text, selections)."""
+        if self._active_tool:
+            self._active_tool.commit_pending()
+
+    def _reset_cursor(self) -> None:
+        if self._active_tool:
             self.setCursor(self._active_tool.cursor())
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
 
     @property
     def color1(self) -> QColor:
@@ -182,6 +149,7 @@ class CanvasWidget(QGraphicsView):
             return
         self._color1 = new_c
         self.color1_changed.emit(self._color1)
+        self.update_selection_overlay()
 
     @property
     def color2(self) -> QColor:
@@ -194,433 +162,539 @@ class CanvasWidget(QGraphicsView):
             return
         self._color2 = new_c
         self.color2_changed.emit(self._color2)
+        self.update_selection_overlay()
+
+    # --- Image ---------------------------------------------------------------------------
 
     def image(self) -> QImage:
         return self._buffer.image
 
-    def set_image_direct(self, image: QImage) -> None:
-        self._buffer.image = image
-        self._resize_preview(image.width(), image.height())
-        self._update_resize_handles()
-        self.update_image_item()
-        self._dirty = True
+    def push_undo(self) -> None:
+        """Remember the current image. Call this right before changing it."""
+        self._undo.push_state(self._buffer.image)
 
     def apply_image(self, image: QImage) -> None:
-        self._undo.push_state(self._buffer.image.copy())
+        """Replace the image as one undoable step."""
+        self.push_undo()
         self._buffer.image = image
-        self._resize_preview(image.width(), image.height())
-        self._update_resize_handles()
-        self.update_image_item()
-        self._dirty = True
+        self._image_replaced()
 
-    def _resize_preview(self, w: int, h: int) -> None:
-        self._preview_pixmap = QPixmap(w, h)
-        self._preview_pixmap.fill(Qt.GlobalColor.transparent)
-        self._preview_item.setPixmap(self._preview_pixmap)
+    def _image_replaced(self) -> None:
+        self.clear_preview()
+        self.update_image_item()
+
+    def update_image_item(self) -> None:
+        old_size = self._image_item.pixmap().size()
+        self._image_item.setPixmap(QPixmap.fromImage(self._buffer.image))
+        if self._buffer.size() != old_size:
+            self._update_scene_rect()
+        if self._fit_to_window:
+            self._apply_fit()
+        self.viewport().update()
+        self.image_changed.emit()
+
+    def commit_drawing(self) -> None:
+        """Merge the preview layer into the image as one undoable step."""
+        self.push_undo()
+        painter = QPainter(self._buffer.image)
+        painter.drawPixmap(0, 0, self._preview_pixmap)
+        painter.end()
+        self._image_replaced()
+
+    def resize_canvas(self, new_width: int, new_height: int) -> None:
+        """Change the canvas size without scaling the picture."""
+        self.push_undo()
+        self._buffer.resize(new_width, new_height, Qt.GlobalColor.white)
+        self._image_replaced()
+
+    def crop_image(self, rect: QRect) -> None:
+        rect = rect.intersected(self._buffer.rect())
+        if rect.isEmpty():
+            return
+        self.push_undo()
+        self._buffer.crop(rect)
+        self._image_replaced()
+
+    def _do_resize_to(self, new_rect: QRect) -> None:
+        old_rect = self._buffer.rect()
+        if new_rect == old_rect or new_rect.isEmpty():
+            return
+        # What is on screen now, seen from the new top left corner
+        origin = new_rect.topLeft()
+        origin_on_screen = self.mapFromScene(QPointF(origin))
+        view = self.mapToScene(self.viewport().rect()).boundingRect().translated(-origin)
+
+        self.push_undo()
+        union = old_rect.united(new_rect)
+        self._buffer.expand_to_rect(union, QColor(Qt.GlobalColor.white))
+        # After expanding, image coordinates start at union.topLeft()
+        self._buffer.crop(new_rect.translated(-union.topLeft()))
+        self._image_replaced()
+
+        if not self._fit_to_window:
+            # Leave everything where it is instead of centering the new size, so the edge
+            # stays where it was dropped. Lasts until the next zoom or size change.
+            self._scene.setSceneRect(self._scene.sceneRect().united(view))
+            self._scroll_by(self.mapFromScene(0, 0) - origin_on_screen)
+
+    def new_image(self, width: int = 800, height: int = 600) -> None:
+        self.commit_pending()
+        self._buffer = ImageBuffer(width, height)
+        self._undo.clear()
+        self._file_path = None
+        self._image_replaced()
+
+    def load_image(self, image: QImage, file_path: str | None = None) -> None:
+        self.commit_pending()
+        self._buffer.image = image
+        self._undo.clear()
+        self._file_path = file_path
+        self._image_replaced()
+        self.set_zoom(100)
+
+    def is_dirty(self) -> bool:
+        return self._undo.is_dirty()
+
+    def has_unsaved_work(self) -> bool:
+        """Like is_dirty(), but also counts what is still floating."""
+        return self.is_dirty() or bool(self._active_tool and self._active_tool.has_pending())
+
+    def file_path(self) -> str | None:
+        return self._file_path
+
+    def mark_saved(self, path: str) -> None:
+        self._file_path = path
+        self._undo.mark_saved()
+        self.image_changed.emit()
+
+    def undo(self) -> None:
+        # Something still floating is the most recent thing the user did, so undo that first.
+        if self._active_tool and self._active_tool.undo_pending():
+            self.update_selection_overlay()
+            return
+        image = self._undo.undo(self._buffer.image)
+        if image is not None:
+            self._buffer.image = image
+            self._image_replaced()
+
+    def redo(self) -> None:
+        if self._active_tool and self._active_tool.redo_pending():
+            self.update_selection_overlay()
+            return
+        self.commit_pending()
+        image = self._undo.redo(self._buffer.image)
+        if image is not None:
+            self._buffer.image = image
+            self._image_replaced()
+
+    # --- Preview layers ------------------------------------------------------------------
 
     @property
     def preview_pixmap(self) -> QPixmap:
         return self._preview_pixmap
 
+    def clear_preview(self) -> None:
+        self._preview_pixmap = QPixmap(self._buffer.size())
+        self._preview_pixmap.fill(Qt.GlobalColor.transparent)
+        self._preview_item.setPixmap(self._preview_pixmap)
+
     def update_preview(self) -> None:
         self._preview_item.setPixmap(self._preview_pixmap)
-        self._scene.update()
         self.update_selection_overlay()
 
-    def _update_border(self) -> None:
-        r = QRectF(0, 0, self._buffer.width(), self._buffer.height())
-        self._border_item.setRect(r)
-
-    def update_image_item(self) -> None:
-        pixmap = QPixmap.fromImage(self._buffer.image)
-        self._image_item.setPixmap(pixmap)
-        self._scene.setSceneRect(QRectF(pixmap.rect()))
-        self._update_border()
-
-        if self._fit_to_window:
-            self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
-
-    def commit_drawing(self) -> None:
-        img = self._buffer.image
-        if self._preview_pixmap.isNull():
-            return
-
-        self._undo.push_state(img.copy())
-
-        painter = QPainter(img)
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        painter.drawPixmap(0, 0, self._preview_pixmap)
-        painter.end()
-
-        self._resize_preview(img.width(), img.height())
-        self.update_image_item()
-        self._dirty = True
-
-    def clear_selection_overlay(self) -> None:
-        self._selection_overlay_item.setPixmap(QPixmap())
-
     def update_selection_overlay(self) -> None:
-        pixmap = QPixmap(self._buffer.width(), self._buffer.height())
-        pixmap.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pixmap)
-
-        if self._active_tool:
+        pixmap = QPixmap()
+        if self._active_tool and self._active_tool.has_overlay():
+            pixmap = QPixmap(self._buffer.size())
+            pixmap.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pixmap)
             self._active_tool.paint_overlay(painter)
-
-        painter.end()
+            painter.end()
         self._selection_overlay_item.setPixmap(pixmap)
+        self.viewport().update()
+        self._emit_status()
 
-    def map_scene_to_image(self, viewport_pos: QPoint) -> QPoint:
-        scene_pt = self.mapToScene(viewport_pos)
-        return QPoint(int(scene_pt.x()), int(scene_pt.y()))
+    # --- View ----------------------------------------------------------------------------
 
-    def resize_image(
-        self, new_width: int, new_height: int, expand_color: QColor = Qt.GlobalColor.white
-    ) -> None:
-        self._undo.push_state(self._buffer.image.copy())
-        self._buffer.resize(new_width, new_height, expand_color)
-        self._resize_preview(new_width, new_height)
-        self._update_resize_handles()
-        self.update_image_item()
-        self._dirty = True
+    def pixel_size(self) -> float:
+        """Size of one screen pixel in image pixels."""
+        return 100.0 / self._zoom_level
 
-    def crop_image(self, rect: QRect) -> None:
-        self._undo.push_state(self._buffer.image.copy())
-        self._buffer.crop(rect)
-        self._resize_preview(rect.width(), rect.height())
-        self._update_resize_handles()
-        self.update_image_item()
-        self._dirty = True
+    def hover_pos(self) -> QPoint | None:
+        """Image pixel under the mouse, or None when it is elsewhere."""
+        return None if self._mouse_pos is None else self.map_scene_to_image(self._mouse_pos)
 
-    def set_zoom(self, zoom_level: int) -> None:
-        self._zoom_level = max(25, min(3200, zoom_level))
-        factor = self._zoom_level / 100.0
-        transform = QTransform()
-        transform.scale(factor, factor)
-        self.setTransform(transform)
+    def map_to_image(self, viewport_pos: QPointF) -> QPointF:
+        """Exact position in image coordinates. Mouse positions are not always whole pixels."""
+        transform, _ = self.viewportTransform().inverted()
+        return transform.map(QPointF(viewport_pos))
+
+    def map_scene_to_image(self, viewport_pos: QPointF | QPoint) -> QPoint:
+        """The image pixel at a position in the viewport."""
+        pos = self.map_to_image(viewport_pos)
+        return QPoint(math.floor(pos.x()), math.floor(pos.y()))
+
+    def visible_image_rect(self) -> QRect:
+        """The part of the image currently on screen."""
+        view = self.mapToScene(self.viewport().rect()).boundingRect().toRect()
+        return view.intersected(self._buffer.rect())
+
+    def zoom_level(self) -> float:
+        return self._zoom_level
+
+    def _update_scene_rect(self) -> None:
+        margin = CANVAS_MARGIN * self.pixel_size()
+        rect = QRectF(self._buffer.rect())
+        self._scene.setSceneRect(rect.adjusted(-margin, -margin, margin, margin))
+
+    def _scroll_by(self, delta: QPoint) -> None:
+        self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() + delta.x())
+        self.verticalScrollBar().setValue(self.verticalScrollBar().value() + delta.y())
+
+    def set_zoom(self, zoom_level: float) -> None:
+        self._fit_to_window = False
+        self._set_zoom_level(max(ZOOM_LEVELS[0], min(ZOOM_LEVELS[-1], zoom_level)))
+
+    def _set_zoom_level(self, zoom_level: float) -> None:
+        viewport = self.viewport()
+        if viewport.underMouse():
+            anchor = viewport.mapFromGlobal(self.cursor().pos())
+        else:
+            anchor = viewport.rect().center()
+        anchor_scene = self.mapToScene(anchor)
+
+        self._zoom_level = zoom_level
+        factor = zoom_level / 100.0
+        self.setTransform(QTransform.fromScale(factor, factor))
+        self._update_scene_rect()
+
+        # Keep the point under the mouse where it was
+        self._scroll_by(self.mapFromScene(anchor_scene) - anchor)
+
+        viewport.update()
         self.zoom_changed.emit(self._zoom_level)
-        self._show_pixel_grid = self._zoom_level >= 800
-        self.update()
+        self.view_changed.emit()
 
     def zoom_in(self) -> None:
-        current = self._zoom_level
         for z in ZOOM_LEVELS:
-            if z > current:
+            if z > self._zoom_level:
                 self.set_zoom(z)
                 return
-        self.set_zoom(min(3200, current * 2))
 
     def zoom_out(self) -> None:
-        current = self._zoom_level
         for z in reversed(ZOOM_LEVELS):
-            if z < current:
+            if z < self._zoom_level:
                 self.set_zoom(z)
                 return
-        self.set_zoom(max(25, current // 2))
-
-    def zoom_centered(self, scene_pos: QPoint) -> None:
-        self.centerOn(self.mapToScene(scene_pos))
-        self.zoom_in()
-
-    def zoom_to_selection(self, rect: QRect) -> None:
-        if rect.isValid() and not rect.isEmpty():
-            self.fitInView(QRectF(rect), Qt.AspectRatioMode.KeepAspectRatio)
 
     def actual_pixels(self) -> None:
         self.set_zoom(100)
 
     def fit_to_window(self) -> None:
         self._fit_to_window = True
-        self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self._apply_fit()
 
-    def new_image(self, width: int = 800, height: int = 600) -> None:
-        self._buffer = ImageBuffer(width, height)
-        self._undo.clear()
-        self._file_path = None
-        self._dirty = False
-        self._resize_preview(width, height)
-        self._update_resize_handles()
-        self.clear_selection_overlay()
-        self.update_image_item()
-        self._undo.push_state(self._buffer.image.copy())
+    def _apply_fit(self) -> None:
+        room = 2 * CANVAS_MARGIN + 2
+        width = max(1, self.viewport().width() - room)
+        height = max(1, self.viewport().height() - room)
+        zoom = 100.0 * min(width / self._buffer.width(), height / self._buffer.height())
+        zoom = max(1.0, min(ZOOM_LEVELS[-1], zoom))
+        if zoom != self._zoom_level:
+            self._set_zoom_level(zoom)
 
-    def load_image(self, image: QImage, file_path: str | None = None) -> None:
-        self._buffer.image = image
-        self._undo.clear()
-        self._file_path = file_path
-        self._dirty = False
-        self._resize_preview(image.width(), image.height())
-        self._update_resize_handles()
-        self.clear_selection_overlay()
-        self.update_image_item()
-        self._undo.push_state(self._buffer.image.copy())
-        self.set_zoom(100)
+    # --- Canvas edge handles -------------------------------------------------------------
 
-    def is_dirty(self) -> bool:
-        return self._dirty
+    def _canvas_handles(self) -> list[tuple[str, QRectF]]:
+        """Handles just outside the image, so they never cover something you want to draw on."""
+        px = self.pixel_size()
+        w = float(self._buffer.width())
+        h = float(self._buffer.height())
+        gap = (CANVAS_HANDLE_GAP + CANVAS_HANDLE_SIZE / 2) * px
+        size = CANVAS_HANDLE_SIZE * px
+        centers = [
+            ("top", w / 2, -gap),
+            ("bottom", w / 2, h + gap),
+            ("left", -gap, h / 2),
+            ("right", w + gap, h / 2),
+            ("bottom_right", w + gap, h + gap),
+        ]
+        return [
+            (name, QRectF(cx - size / 2, cy - size / 2, size, size)) for name, cx, cy in centers
+        ]
 
-    def file_path(self) -> str | None:
-        return self._file_path
+    def _resize_handle_at(self, event: QMouseEvent) -> str | None:
+        if self._active_tool and self._active_tool.has_handle_at(event):
+            return None
+        scene_pos = self.map_to_image(event.position())
+        reach = CANVAS_HANDLE_REACH * self.pixel_size()
+        for name, rect in self._canvas_handles():
+            if rect.adjusted(-reach, -reach, reach, reach).contains(scene_pos):
+                return name
+        return None
 
-    def set_file_path(self, path: str | None) -> None:
-        self._file_path = path
+    def _update_resize_drag(self, scene_pos: QPointF) -> None:
+        left, top = 0, 0
+        right, bottom = self._buffer.width(), self._buffer.height()
+        # How far the mouse went, not where it is: the handle is some way off the edge
+        moved = scene_pos - self._resize_drag_start
+        dx, dy = round(moved.x()), round(moved.y())
+        handle = self._resize_drag_handle
 
-    def undo(self) -> None:
-        image = self._undo.undo(self._buffer.image)
-        if image:
-            self._buffer.image = image
-            self._resize_preview(image.width(), image.height())
-            self._update_resize_handles()
-            self.update_image_item()
-            self._dirty = self._undo.is_dirty()
+        if handle == "left":
+            left = min(dx, right - 1)
+        if handle in ("right", "bottom_right"):
+            right = max(right + dx, 1)
+        if handle == "top":
+            top = min(dy, bottom - 1)
+        if handle in ("bottom", "bottom_right"):
+            bottom = max(bottom + dy, 1)
 
-    def redo(self) -> None:
-        image = self._undo.redo(self._buffer.image)
-        if image:
-            self._buffer.image = image
-            self._resize_preview(image.width(), image.height())
-            self._update_resize_handles()
-            self.update_image_item()
-            self._dirty = self._undo.is_dirty()
+        self._resize_preview_rect = QRect(left, top, right - left, bottom - top)
+        self.viewport().update()
 
-    def can_undo(self) -> bool:
-        return self._undo.can_undo()
+    def _end_resize_drag(self) -> None:
+        self._resize_drag_handle = None
+        self._resize_preview_rect = None
+        self._reset_cursor()
+        self.viewport().update()
 
-    def can_redo(self) -> bool:
-        return self._undo.can_redo()
+    # --- Events --------------------------------------------------------------------------
+
+    def _emit_status(self) -> None:
+        if self._mouse_pos is not None:
+            self._status_pos = self.map_scene_to_image(self._mouse_pos)
+        pos = self._status_pos
+        size = QSize()
+        if self._resize_preview_rect is not None:
+            size = self._resize_preview_rect.size()
+        elif self._active_tool:
+            size = self._active_tool.selection_size()
+        self.status_coords.emit(pos.x(), pos.y(), size.width(), size.height())
+
+    def viewportEvent(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Leave:
+            self._mouse_pos = None
+            self.viewport().update()
+        return super().viewportEvent(event)
+
+    def scrollContentsBy(self, dx: int, dy: int) -> None:
+        super().scrollContentsBy(dx, dy)
+        self.view_changed.emit()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._update_scene_rect()
+        if self._fit_to_window:
+            self._apply_fit()
+        self.view_changed.emit()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        if event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            # Smooth wheels and touchpads send many small steps; 120 is one notch
             delta = event.angleDelta().y()
-            if delta > 0:
-                self.zoom_in()
-            else:
-                self.zoom_out()
+            if delta * self._wheel_delta < 0:
+                self._wheel_delta = 0
+            self._wheel_delta += delta
+            while abs(self._wheel_delta) >= WHEEL_NOTCH:
+                if self._wheel_delta > 0:
+                    self.zoom_in()
+                    self._wheel_delta -= WHEEL_NOTCH
+                else:
+                    self.zoom_out()
+                    self._wheel_delta += WHEEL_NOTCH
             event.accept()
         else:
             super().wheelEvent(event)
 
-    def _update_resize_drag(self, scene_pos: QPointF) -> None:
-        if self._resize_preview_rect is None:
-            return
-        handle = self._resize_drag_handle
-        bw = self._buffer.width()
-        bh = self._buffer.height()
-        left, top, right, bottom = 0.0, 0.0, float(bw), float(bh)
-        sx, sy = scene_pos.x(), scene_pos.y()
-
-        if handle == "left":
-            left = min(sx, right - 1.0)
-        elif handle == "right":
-            right = max(sx, left + 1.0)
-        elif handle == "top":
-            top = min(sy, bottom - 1.0)
-        elif handle == "bottom":
-            bottom = max(sy, top + 1.0)
-
-        new_rect = QRectF(QPointF(left, top), QPointF(right, bottom)).normalized()
-        self._resize_preview_rect = QRect(
-            int(round(new_rect.x())),
-            int(round(new_rect.y())),
-            max(1, int(round(new_rect.width()))),
-            max(1, int(round(new_rect.height()))),
-        )
-        self.viewport().update()
-
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self.setFocus(Qt.FocusReason.MouseFocusReason)
+        event.accept()
+        if self._resize_drag_handle is not None:
+            return
 
         if event.button() == Qt.MouseButton.MiddleButton:
             self._panning = True
             self._pan_start = event.position().toPoint()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            event.accept()
             return
 
-        scene_pos = self.mapToScene(event.position().toPoint())
-        handle = self._resize_handle_at(scene_pos)
-        if handle is not None and event.button() == Qt.MouseButton.LeftButton:
-            self._resize_dragging = True
-            self._resize_drag_handle = handle
-            self._resize_drag_start_scene = scene_pos
-            self._resize_preview_rect = QRect(
-                0, 0, self._buffer.width(), self._buffer.height()
-            )
-            event.accept()
-            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            scene_pos = self.map_to_image(event.position())
+            handle = self._resize_handle_at(event)
+            if handle is not None:
+                self.commit_pending()
+                self._resize_drag_handle = handle
+                self._resize_drag_start = scene_pos
+                self._resize_preview_rect = self._buffer.rect()
+                return
 
         if self._active_tool:
             self._active_tool.mouse_press_event(event)
-
-        self.update_selection_overlay()
-        super().mousePressEvent(event)
+            self.update_selection_overlay()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        scene_pos = self.mapToScene(event.position().toPoint())
+        event.accept()
+        viewport_pos = event.position().toPoint()
+        scene_pos = self.map_to_image(event.position())
+        self._mouse_pos = event.position()
 
-        if self._resize_dragging:
+        if self._resize_drag_handle is not None:
             self._update_resize_drag(scene_pos)
-            event.accept()
+            self._emit_status()
             return
 
         if self._panning:
-            delta = event.position().toPoint() - self._pan_start
-            self._pan_start = event.position().toPoint()
+            delta = viewport_pos - self._pan_start
+            self._pan_start = viewport_pos
             hsb = self.horizontalScrollBar()
             vsb = self.verticalScrollBar()
             hsb.setValue(hsb.value() - delta.x())
             vsb.setValue(vsb.value() - delta.y())
-            event.accept()
             return
 
-        handle = self._resize_handle_at(scene_pos)
+        handle = None
+        if event.buttons() == Qt.MouseButton.NoButton:
+            handle = self._resize_handle_at(event)
         if handle != self._resize_hover:
             self._resize_hover = handle
             if handle in ("left", "right"):
                 self.setCursor(Qt.CursorShape.SizeHorCursor)
             elif handle in ("top", "bottom"):
                 self.setCursor(Qt.CursorShape.SizeVerCursor)
-            elif self._active_tool:
-                self.setCursor(self._active_tool.cursor())
+            elif handle == "bottom_right":
+                self.setCursor(Qt.CursorShape.SizeFDiagCursor)
             else:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self._reset_cursor()
 
-        if self._active_tool:
+        if self._active_tool and handle is None:
             self._active_tool.mouse_move_event(event)
 
-        self.update_selection_overlay()
-
-        image_pos = self.map_scene_to_image(event.position().toPoint())
-        self.status_coords.emit(
-            image_pos.x(),
-            image_pos.y(),
-            0,
-            0,
-            self._buffer.width(),
-            self._buffer.height(),
-            self._zoom_level,
-        )
-        super().mouseMoveEvent(event)
+        self.viewport().update()
+        self._emit_status()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if self._resize_dragging:
-            if self._resize_preview_rect is not None:
-                self._do_resize_to(self._resize_preview_rect)
-            self._resize_dragging = False
-            self._resize_drag_handle = None
-            self._resize_drag_start_scene = QPointF()
-            self._resize_preview_rect = None
-            if self._active_tool:
-                self.setCursor(self._active_tool.cursor())
-            else:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
-            event.accept()
+        event.accept()
+        if self._resize_drag_handle is not None:
+            if event.button() == Qt.MouseButton.LeftButton:
+                new_rect = self._resize_preview_rect
+                self._end_resize_drag()
+                self._do_resize_to(new_rect)
             return
 
         if event.button() == Qt.MouseButton.MiddleButton:
             self._panning = False
-            if self._active_tool:
-                self.setCursor(self._active_tool.cursor())
-            else:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
-            event.accept()
+            self._reset_cursor()
             return
 
         if self._active_tool:
             self._active_tool.mouse_release_event(event)
-
-        self.update_selection_overlay()
-        super().mouseReleaseEvent(event)
+            self.update_selection_overlay()
+        self._emit_status()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        if self._active_tool:
-            if hasattr(self._active_tool, "mouse_double_click_event"):
-                self._active_tool.mouse_double_click_event(event)
-        super().mouseDoubleClickEvent(event)
+        event.accept()
+        on_handle = self._resize_handle_at(event)
+        if event.button() == Qt.MouseButton.MiddleButton or on_handle:
+            self.mousePressEvent(event)
+        elif self._active_tool:
+            self._active_tool.mouse_double_click_event(event)
+            self.update_selection_overlay()
+
+    def event(self, event: QEvent) -> bool:
+        # Let the tool take keys such as Delete before the menu shortcuts see them.
+        if (
+            event.type() == QEvent.Type.ShortcutOverride
+            and self._active_tool
+            and self._active_tool.overrides_shortcut(event)
+        ):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def focusNextPrevChild(self, forward: bool) -> bool:
+        if self._active_tool and self._active_tool.captures_tab():
+            return False
+        return super().focusNextPrevChild(forward)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Control:
+        # Key events arrive accepted; ignore first so that only a tool using the key claims it.
+        event.ignore()
+        if self._resize_drag_handle is not None:
+            if event.key() == Qt.Key.Key_Escape:
+                self._end_resize_drag()
+            event.accept()
             return
         if self._active_tool:
             self._active_tool.key_press_event(event)
-            self.update_selection_overlay()
-        if not event.isAccepted():
-            super().keyPressEvent(event)
+            if event.isAccepted():
+                self.update_selection_overlay()
+                return
+        super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event: QKeyEvent) -> None:
         if self._active_tool:
             self._active_tool.key_release_event(event)
         super().keyReleaseEvent(event)
 
+    def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
+        super().drawBackground(painter, rect)
+        px = self.pixel_size()
+        frame = QRectF(self._buffer.rect())
+        painter.fillRect(frame.adjusted(-px, -px, px, px), QColor(80, 80, 80))
+        painter.fillRect(frame, self.backgroundBrush())
+
     def drawForeground(self, painter: QPainter, rect: QRectF) -> None:
-        # Resize preview outline
+        if self._zoom_level >= PIXEL_GRID_ZOOM:
+            self._draw_pixel_grid(painter, rect)
+
+        if self._active_tool:
+            painter.save()
+            self._active_tool.paint_decorations(painter, self.pixel_size())
+            painter.restore()
+
         if self._resize_preview_rect is not None:
-            pen = QPen(QColor(0, 120, 215), 2.0, Qt.PenStyle.DashLine)
-            painter.setPen(pen)
+            painter.setPen(QPen(QColor(0, 120, 215), 0, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(QRectF(self._resize_preview_rect))
 
-        # Pixel grid
-        if self._show_pixel_grid:
-            painter.setPen(QPen(QColor(200, 200, 200, 30), 1))
-            factor = self._zoom_level / 100.0
-            if factor >= 8:
-                scene_rect = self.mapToScene(self.viewport().rect()).boundingRect()
-                left = max(0, int(scene_rect.left()))
-                top = max(0, int(scene_rect.top()))
-                right = min(self._buffer.width(), int(scene_rect.right()) + 1)
-                bottom = min(self._buffer.height(), int(scene_rect.bottom()) + 1)
+        painter.setPen(QPen(QColor(0, 80, 160), 0))
+        painter.setBrush(QColor(0, 120, 215))
+        for _, handle_rect in self._canvas_handles():
+            painter.drawRect(handle_rect)
 
-                for x in range(left, right + 1):
-                    painter.drawLine(QPointF(x, top), QPointF(x, bottom))
-                for y in range(top, bottom + 1):
-                    painter.drawLine(QPointF(left, y), QPointF(right, y))
+    def _draw_pixel_grid(self, painter: QPainter, rect: QRectF) -> None:
+        left = max(0, math.floor(rect.left()))
+        top = max(0, math.floor(rect.top()))
+        right = min(self._buffer.width(), math.ceil(rect.right()))
+        bottom = min(self._buffer.height(), math.ceil(rect.bottom()))
+        painter.setPen(QPen(QColor(128, 128, 128, 90), 0))
+        for x in range(left, right + 1):
+            painter.drawLine(QPointF(x, top), QPointF(x, bottom))
+        for y in range(top, bottom + 1):
+            painter.drawLine(QPointF(left, y), QPointF(right, y))
 
-        # Canvas resize handles
-        handle_color = QColor(0, 120, 215)
-        handle_outline = QColor(0, 80, 160)
-        for name, hr in self._resize_handles:
-            painter.setBrush(handle_color)
-            painter.setPen(QPen(handle_outline, 1.0))
-            painter.drawRect(hr)
+    # --- Drag and drop -------------------------------------------------------------------
 
-    def dragEnterEvent(self, event) -> None:
-        if event.mimeData().hasUrls():
-            for url in event.mimeData().urls():
-                path = url.toLocalFile()
-                if path.lower().endswith((".png", ".jpg", ".jpeg", ".bmp")):
-                    event.acceptProposedAction()
-                    return
-        super().dragEnterEvent(event)
-
-    def dropEvent(self, event) -> None:
+    @staticmethod
+    def _dropped_image_path(event) -> str | None:
         for url in event.mimeData().urls():
             path = url.toLocalFile()
-            if path.lower().endswith((".png", ".jpg", ".jpeg", ".bmp")):
-                image = QImage(path)
-                if not image.isNull():
-                    from PySide6.QtWidgets import QMessageBox
+            if can_open(path):
+                return path
+        return None
 
-                    msg = QMessageBox(self)
-                    msg.setWindowTitle("Open Image")
-                    msg.setText(f"Open {path.split('/')[-1]}?")
-                    msg.setInformativeText("Choose an action:")
-                    open_btn = msg.addButton("Open", QMessageBox.ButtonRole.ActionRole)
-                    insert_btn = msg.addButton(
-                        "Insert into canvas", QMessageBox.ButtonRole.ActionRole
-                    )
-                    msg.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-                    msg.exec()
+    def dragEnterEvent(self, event) -> None:
+        if self._dropped_image_path(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
-                    if msg.clickedButton() == open_btn:
-                        self.load_image(image, path)
-                    elif msg.clickedButton() == insert_btn:
-                        if hasattr(self._active_tool, "paste_selection"):
-                            self._active_tool.paste_selection(image)
-                    return
-        super().dropEvent(event)
+    # QGraphicsView would hand this to the scene, which refuses the drop
+    dragMoveEvent = dragEnterEvent
 
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        super().resizeEvent(event)
-        if self._fit_to_window:
-            self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+    def dropEvent(self, event) -> None:
+        path = self._dropped_image_path(event)
+        if path:
+            event.acceptProposedAction()
+            self.file_dropped.emit(path)

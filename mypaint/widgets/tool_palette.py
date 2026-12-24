@@ -1,5 +1,5 @@
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QGridLayout, QToolButton
 
 TOOL_NAMES = [
@@ -46,17 +46,33 @@ TOOL_LABELS = {
     "select_freeform": "Free-form selection",
 }
 
+# Single key shortcuts, handled by the main window
+TOOL_KEYS = {
+    "select_rect": "S",
+    "pencil": "P",
+    "brush": "B",
+    "eraser": "E",
+    "fill": "F",
+    "picker": "I",
+    "magnifier": "Z",
+    "text": "T",
+    "line": "L",
+    "curve": "C",
+    "rectangle": "R",
+    "ellipse": "O",
+}
+
 TOOLS_PER_ROW = 7
 
 
-def _render_tool_icon(tool_name: str, size: int = 24) -> QIcon:
+def _render_tool_icon(tool_name: str, ink: QColor, size: int = 24) -> QIcon:
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    pen = QPen(QColor(80, 80, 80), 1.5)
+    pen = QPen(ink, 1.5)
     painter.setPen(pen)
-    brush = QColor(60, 60, 60)
+    brush = ink
 
     cx, cy = size // 2, size // 2
     s4, s8, s3 = size // 4, size // 8, size // 3
@@ -85,7 +101,7 @@ def _render_tool_icon(tool_name: str, size: int = 24) -> QIcon:
         tip.lineTo(cx + s4 + 4, cy - s4 + 2)
         tip.lineTo(cx + s4 + 1, cy - s4 + 4)
         tip.closeSubpath()
-        painter.setBrush(QColor(60, 60, 60))
+        painter.setBrush(ink)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawPath(tip)
     elif tool_name == "brush":
@@ -109,7 +125,7 @@ def _render_tool_icon(tool_name: str, size: int = 24) -> QIcon:
         painter.drawLine(cx - s4, cy - s4 + 2, cx + s4, cy - s4 + 2)
         painter.drawLine(cx - s4, cy - s4 + 2, cx - s4 - 3, cy - s4)
         painter.drawLine(cx + s4, cy - s4 + 2, cx + s4 + 3, cy - s4)
-        painter.setBrush(QColor(80, 80, 80))
+        painter.setBrush(ink)
         painter.setPen(Qt.PenStyle.NoPen)
         for dx in (-2, 0, 2):
             painter.drawRect(cx + dx, cy + s4 - 1, 1, 3)
@@ -155,7 +171,7 @@ def _render_tool_icon(tool_name: str, size: int = 24) -> QIcon:
         path.lineTo(cx, cy + 2)
         path.lineTo(cx - s4, cy + 2)
         path.closeSubpath()
-        painter.setBrush(QColor(80, 80, 80))
+        painter.setBrush(ink)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawPath(path)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -169,7 +185,7 @@ def _render_tool_icon(tool_name: str, size: int = 24) -> QIcon:
         path.lineTo(cx - 0, cy + 2)
         path.lineTo(cx + s4, cy + 2)
         path.closeSubpath()
-        painter.setBrush(QColor(80, 80, 80))
+        painter.setBrush(ink)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawPath(path)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -183,7 +199,7 @@ def _render_tool_icon(tool_name: str, size: int = 24) -> QIcon:
         path.lineTo(cx + 2, cy)
         path.lineTo(cx + 2, cy + s4)
         path.closeSubpath()
-        painter.setBrush(QColor(80, 80, 80))
+        painter.setBrush(ink)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawPath(path)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -197,17 +213,17 @@ def _render_tool_icon(tool_name: str, size: int = 24) -> QIcon:
         path.lineTo(cx + 2, cy + 0)
         path.lineTo(cx + 2, cy - s4)
         path.closeSubpath()
-        painter.setBrush(QColor(80, 80, 80))
+        painter.setBrush(ink)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawPath(path)
         painter.setBrush(Qt.BrushStyle.NoBrush)
     elif tool_name == "select_rect":
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(80, 80, 80), 1, Qt.PenStyle.DashLine))
+        painter.setPen(QPen(ink, 1, Qt.PenStyle.DashLine))
         painter.drawRect(QRect(cx - s4, cy - s4, size // 2, size // 2))
     elif tool_name == "select_freeform":
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(80, 80, 80), 1, Qt.PenStyle.DashLine))
+        painter.setPen(QPen(ink, 1, Qt.PenStyle.DashLine))
         path = [
             (cx - s4, cy - s8),
             (cx - s8, cy - s4),
@@ -228,8 +244,12 @@ class ToolButton(QToolButton):
         super().__init__(parent)
         self._tool_name = tool_name
         self.setCheckable(True)
-        self.setIcon(_render_tool_icon(tool_name))
-        self.setToolTip(TOOL_LABELS.get(tool_name, tool_name))
+        ink = self.palette().color(QPalette.ColorRole.ButtonText)
+        self.setIcon(_render_tool_icon(tool_name, ink))
+        tooltip = TOOL_LABELS.get(tool_name, tool_name)
+        if tool_name in TOOL_KEYS:
+            tooltip += f" ({TOOL_KEYS[tool_name]})"
+        self.setToolTip(tooltip)
         self.setFixedSize(32, 32)
         self.setIconSize(QSize(20, 20))
 

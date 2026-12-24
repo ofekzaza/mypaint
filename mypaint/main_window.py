@@ -1,8 +1,21 @@
+import math
 import os
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QKeySequence, QTransform
+
+from PySide6.QtCore import QEvent, QSettings, QSize, Qt
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFont,
+    QFontDatabase,
+    QFontInfo,
+    QImage,
+    QKeyEvent,
+    QKeySequence,
+    QTransform,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -11,7 +24,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
-    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QToolBar,
@@ -24,7 +36,7 @@ from mypaint.canvas.canvas_widget import CanvasWidget
 from mypaint.dialogs.properties_dialog import PropertiesDialog
 from mypaint.dialogs.resize_dialog import ResizeDialog
 from mypaint.services.clipboard_service import ClipboardService
-from mypaint.services.file_service import FileService
+from mypaint.services.file_service import FileService, can_save, flattened
 from mypaint.tools.brush_tool import BrushTool
 from mypaint.tools.color_picker_tool import ColorPickerTool
 from mypaint.tools.eraser_tool import EraserTool
@@ -33,16 +45,16 @@ from mypaint.tools.magnifier_tool import MagnifierTool
 from mypaint.tools.pencil_tool import PencilTool
 from mypaint.tools.selection_tool import SelectionTool
 from mypaint.tools.shape_tools import (
-    ArrowDownTool,
-    ArrowLeftTool,
-    ArrowRightTool,
-    ArrowUpTool,
     FILL_BOTH,
     FILL_FILL,
     FILL_OUTLINE,
     STROKE_DASHED,
     STROKE_DOTTED,
     STROKE_SOLID,
+    ArrowDownTool,
+    ArrowLeftTool,
+    ArrowRightTool,
+    ArrowUpTool,
     CurveTool,
     EllipseTool,
     LineTool,
@@ -55,7 +67,32 @@ from mypaint.widgets.color_palette import ColorPalette
 from mypaint.widgets.rulers import HRuler, VRuler
 from mypaint.widgets.size_selector import SizeSelector
 from mypaint.widgets.thumbnail_window import ThumbnailWindow
-from mypaint.widgets.tool_palette import ToolPalette
+from mypaint.widgets.tool_palette import TOOL_KEYS, ToolPalette
+
+SHAPE_TOOLS = {
+    "line",
+    "curve",
+    "rectangle",
+    "ellipse",
+    "rounded_rect",
+    "polygon",
+    "arrow_right",
+    "arrow_left",
+    "arrow_up",
+    "arrow_down",
+}
+FILLED_TOOLS = SHAPE_TOOLS - {"line", "curve"}
+SIZE_TOOLS = {"pencil", "brush", "eraser"} | SHAPE_TOOLS
+SELECT_TOOLS = {"select_rect", "select_freeform"}
+
+MAX_RECENT_FILES = 8
+
+# XKB key codes, the same on Wayland and X11
+QWERTY_SCAN_CODES = {
+    code: letter
+    for first, row in ((24, "QWERTYUIOP"), (38, "ASDFGHJKL"), (52, "ZXCVBNM"))
+    for code, letter in enumerate(row, first)
+}
 
 
 class MainWindow(QMainWindow):
@@ -67,12 +104,15 @@ class MainWindow(QMainWindow):
         self._file_service = FileService()
         self._clipboard_service = ClipboardService()
 
-        self._recent_files: list[str] = []
-        self._fullscreen = False
-        self._show_thumbnail = False
-        self._show_rulers = False
+        recent = QSettings().value("recentFiles", [])
+        # QSettings returns a one-item list as a plain string
+        self._recent_files: list[str] = [recent] if isinstance(recent, str) else list(recent or [])
+        self._canvas_only = False  # F11: full screen without menu, status and tool bar
+        self._chrome_hidden = False
+        self._toolbar_was_visible = True
 
-
+        # Every tool remembers its own size; all shapes share one
+        self._tool_sizes = {"pencil": 1, "brush": 5, "eraser": 16, "shapes": 1}
 
         self._thumbnail_window: ThumbnailWindow | None = None
         self._active_shape_fill = FILL_OUTLINE
@@ -86,48 +126,35 @@ class MainWindow(QMainWindow):
         self._setup_toolbar_menu()
         self._setup_statusbar()
 
+        self.canvas.status_coords.connect(self._update_status)
+        self.canvas.image_changed.connect(self._on_image_changed)
+        self.canvas.view_changed.connect(self._on_view_changed)
+        self.canvas.file_dropped.connect(self._on_file_dropped)
+        self._on_tool_selected(self._tool_palette.active_tool)
+        self._on_image_changed()
+
     def _setup_canvas(self) -> None:
         self.canvas = CanvasWidget()
         self.canvas.color1_changed.connect(self._on_color1_changed)
         self.canvas.color2_changed.connect(self._on_color2_changed)
 
-        scroll = QScrollArea()
-        scroll.setWidget(self.canvas)
-        scroll.setWidgetResizable(True)
-        scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-
         self._h_ruler = HRuler()
         self._v_ruler = VRuler()
+
+        layout = QGridLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._h_ruler, 0, 1)
+        layout.addWidget(self._v_ruler, 1, 0)
+        layout.addWidget(self.canvas, 1, 1)
         self._h_ruler.setVisible(False)
         self._v_ruler.setVisible(False)
 
-        ruler_vlayout = QVBoxLayout()
-        ruler_vlayout.setContentsMargins(0, 0, 0, 0)
-        ruler_vlayout.setSpacing(0)
-
-        corner = QFrame()
-        corner.setFixedSize(20, 20)
-        top_layout = QHBoxLayout()
-        top_layout.setContentsMargins(0, 0, 0, 0)
-        top_layout.setSpacing(0)
-        top_layout.addWidget(corner)
-        top_layout.addWidget(self._h_ruler)
-        ruler_vlayout.addLayout(top_layout)
-
-        mid_layout = QHBoxLayout()
-        mid_layout.setContentsMargins(0, 0, 0, 0)
-        mid_layout.setSpacing(0)
-        mid_layout.addWidget(self._v_ruler)
-        mid_layout.addWidget(scroll)
-        ruler_vlayout.addLayout(mid_layout)
-
         central = QWidget()
-        central.setLayout(ruler_vlayout)
+        central.setLayout(layout)
         self.setCentralWidget(central)
 
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
-        self.canvas.status_coords.connect(self._update_status)
 
     def _setup_tools(self) -> None:
         pencil = PencilTool(self.canvas)
@@ -177,25 +204,9 @@ class MainWindow(QMainWindow):
 
         self.canvas.set_active_tool("pencil")
 
-        text.editing_started.connect(self._on_text_editing_started)
-        text.editing_finished.connect(self._on_text_editing_finished)
-
         self._select_rect_tool = select_rect
         self._select_free_tool = select_free
         self._text_tool = text
-        self._pencil_tool = pencil
-        self._brush_tool = brush
-        self._eraser_tool = eraser
-        self._line_tool = line
-        self._curve_tool = curve
-        self._rect_tool = rect
-        self._ellipse_tool = ellipse
-        self._rounded_rect_tool = rounded_rect
-        self._polygon_tool = polygon
-        self._arrow_right_tool = arrow_right
-        self._arrow_left_tool = arrow_left
-        self._arrow_up_tool = arrow_up
-        self._arrow_down_tool = arrow_down
 
     def _setup_widgets(self) -> None:
         self._tool_palette = ToolPalette()
@@ -209,6 +220,7 @@ class MainWindow(QMainWindow):
 
         self._size_selector = SizeSelector()
         self._size_selector.size_changed.connect(self._on_size_changed)
+        self._size_selector.picked.connect(self.canvas.setFocus)
 
         self._stroke_style_combo = QComboBox()
         self._stroke_style_combo.addItem("Solid")
@@ -222,58 +234,76 @@ class MainWindow(QMainWindow):
         self._fill_mode_combo.addItem("Outline + Fill")
         self._fill_mode_combo.currentIndexChanged.connect(self._on_fill_mode_changed)
 
+    def _select_tool(self, tool_name: str) -> None:
+        self._tool_palette.set_active_tool(tool_name)
+
+    @staticmethod
+    def _size_key(tool_name: str) -> str:
+        return "shapes" if tool_name in SHAPE_TOOLS else tool_name
+
     def _on_tool_selected(self, tool_name: str) -> None:
         self.canvas.set_active_tool(tool_name)
 
-        shape_tools = {"line", "curve", "rectangle", "ellipse", "rounded_rect", "polygon", "arrow_right", "arrow_left", "arrow_up", "arrow_down"}
-        size_tools = {"pencil", "brush", "eraser", "line"} | shape_tools
-        select_tools = {"select_rect", "select_freeform"}
+        options = [
+            (self._size_selector, tool_name in SIZE_TOOLS),
+            (self._fill_mode_combo, tool_name in FILLED_TOOLS),
+            (self._stroke_style_combo, tool_name in SHAPE_TOOLS),
+            (self._transparent_select_check, tool_name in SELECT_TOOLS),
+            (self._text_inline_frame, tool_name == "text"),
+        ]
+        # Hide first: old and new options together would make the toolbar jump
+        for widget, visible in sorted(options, key=lambda option: option[1]):
+            widget.setVisible(visible)
 
-        self._size_selector.setVisible(tool_name in size_tools)
-
-        show_fill = tool_name in shape_tools
-        self._fill_mode_combo.setVisible(show_fill)
-        self._stroke_style_combo.setVisible(show_fill)
-
-        self._transparent_select_check.setVisible(tool_name in select_tools)
-
-        # Propagate current UI settings to the newly selected tool
-        tool = self.canvas._active_tool
-        if tool:
-            if hasattr(tool, "set_size"):
-                tool.set_size(self._size_selector.current_size())
-            if hasattr(tool, "set_fill_mode"):
-                tool.set_fill_mode(self._active_shape_fill)
-            if hasattr(tool, "set_stroke_style"):
-                tool.set_stroke_style(self._active_stroke_style)
-
-        if tool_name == "text":
-            if self._text_tool and self._text_tool.is_editing():
-                self._show_text_toolbar()
-        else:
-            if self._text_tool and self._text_tool.is_editing():
-                self._text_tool.commit()
-            self._hide_text_toolbar()
+        # Hand the current settings to the newly selected tool
+        tool = self.canvas.active_tool()
+        if tool_name in SIZE_TOOLS:
+            size = self._tool_sizes[self._size_key(tool_name)]
+            self._size_selector.set_size(size)
+            tool.set_size(size)
+        if tool_name in SHAPE_TOOLS:
+            tool.set_fill_mode(self._active_shape_fill)
+            tool.set_stroke_style(self._active_stroke_style)
+        self.canvas.setFocus()
 
     def _on_size_changed(self, size: int) -> None:
-        self.canvas._tool_size = size
-        tool = self.canvas._active_tool
-        if tool and hasattr(tool, "set_size"):
-            tool.set_size(size)
+        tool_name = self._tool_palette.active_tool
+        if tool_name in SIZE_TOOLS:
+            self._tool_sizes[self._size_key(tool_name)] = size
+            self.canvas.active_tool().set_size(size)
+        self.canvas.setFocus()
 
     def _on_stroke_style_changed(self, index: int) -> None:
-        styles = [STROKE_SOLID, STROKE_DASHED, STROKE_DOTTED]
-        self._active_stroke_style = styles[index] if index < len(styles) else STROKE_SOLID
-        tool = self.canvas._active_tool
-        if tool and hasattr(tool, "set_stroke_style"):
-            tool.set_stroke_style(self._active_stroke_style)
+        self._active_stroke_style = [STROKE_SOLID, STROKE_DASHED, STROKE_DOTTED][index]
+        self.canvas.active_tool().set_stroke_style(self._active_stroke_style)
+        self.canvas.setFocus()
 
     def _on_fill_mode_changed(self, index: int) -> None:
-        modes = [FILL_OUTLINE, FILL_FILL, FILL_BOTH]
-        self._active_shape_fill = modes[index] if index < len(modes) else FILL_OUTLINE
-        tool = self.canvas._active_tool
-        if tool and hasattr(tool, "set_fill_mode"):
-            tool.set_fill_mode(self._active_shape_fill)
+        self._active_shape_fill = [FILL_OUTLINE, FILL_FILL, FILL_BOTH][index]
+        self.canvas.active_tool().set_fill_mode(self._active_shape_fill)
+        self.canvas.setFocus()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        """Single key shortcuts. Only reached when the canvas and its tool did not use the key."""
+        if event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if event.key() == Qt.Key.Key_BracketLeft:
+                self._size_selector.step(-1)
+                return
+            if event.key() == Qt.Key.Key_BracketRight:
+                self._size_selector.step(1)
+                return
+            typed = event.text().upper()
+            if not typed.isascii():
+                # Hebrew, Cyrillic...: go by where the key is on a QWERTY keyboard
+                typed = QWERTY_SCAN_CODES.get(event.nativeScanCode(), "")
+            if typed == "X":
+                self._swap_colors()
+                return
+            for tool_name, key in TOOL_KEYS.items():
+                if typed == key:
+                    self._select_tool(tool_name)
+                    return
+        super().keyPressEvent(event)
 
     def _setup_menus(self) -> None:
         menubar = self.menuBar()
@@ -293,8 +323,8 @@ class MainWindow(QMainWindow):
         self._add_action(file_menu, "E&xit", None, self.close)
 
         edit_menu = menubar.addMenu("&Edit")
-        self._undo_action = self._add_action(edit_menu, "&Undo", "Ctrl+Z", self._edit_undo)
-        self._redo_action = self._add_action(edit_menu, "&Redo", "Ctrl+Y", self._edit_redo)
+        self._add_action(edit_menu, "&Undo", "Ctrl+Z", self._edit_undo)
+        self._add_action(edit_menu, "&Redo", ["Ctrl+Y", "Ctrl+Shift+Z"], self._edit_redo)
         edit_menu.addSeparator()
         self._add_action(edit_menu, "&Copy", "Ctrl+C", self._edit_copy)
         self._add_action(edit_menu, "Cu&t", "Ctrl+X", self._edit_cut)
@@ -306,15 +336,19 @@ class MainWindow(QMainWindow):
         self._add_action(edit_menu, "&Delete", "Delete", self._edit_delete)
 
         self._view_menu = menubar.addMenu("&View")
-        self._add_action(self._view_menu, "Zoom &In", None, lambda: self.canvas.zoom_in())
-        self._add_action(self._view_menu, "Zoom &Out", None, lambda: self.canvas.zoom_out())
-        self._add_action(self._view_menu, "Actual &Pixels", None, self.canvas.actual_pixels)
-        self._add_action(self._view_menu, "Fit to &Window", None, self.canvas.fit_to_window)
+        self._add_action(self._view_menu, "Zoom &In", ["Ctrl++", "Ctrl+="], self.canvas.zoom_in)
+        self._add_action(self._view_menu, "Zoom &Out", "Ctrl+-", self.canvas.zoom_out)
+        self._add_action(self._view_menu, "Actual &Pixels", "Ctrl+0", self.canvas.actual_pixels)
+        self._add_action(self._view_menu, "Fit to &Window", "Ctrl+9", self.canvas.fit_to_window)
         self._view_menu.addSeparator()
         self._add_action(self._view_menu, "&Full Screen", "F11", self._toggle_fullscreen)
         self._view_menu.addSeparator()
-        self._add_action(self._view_menu, "&Thumbnail", None, self._toggle_thumbnail)
-        self._add_action(self._view_menu, "&Rulers", None, self._toggle_rulers)
+        self._thumbnail_action = self._add_action(self._view_menu, "&Thumbnail", None)
+        self._thumbnail_action.setCheckable(True)
+        self._thumbnail_action.toggled.connect(self._show_thumbnail)
+        rulers_action = self._add_action(self._view_menu, "&Rulers", None)
+        rulers_action.setCheckable(True)
+        rulers_action.toggled.connect(self._show_rulers)
 
         image_menu = menubar.addMenu("&Image")
         self._add_action(image_menu, "&Flip Horizontal", None, self._image_flip_h)
@@ -331,33 +365,56 @@ class MainWindow(QMainWindow):
 
         colors_menu = menubar.addMenu("&Colors")
         self._add_action(colors_menu, "Edit Colors...", None, self._color_edit)
+        self._add_action(colors_menu, "&Swap Colors (X)", None, self._swap_colors)
 
         help_menu = menubar.addMenu("&Help")
         self._add_action(help_menu, "&About Paint", None, self._show_about)
 
-    def _add_action(self, menu: QMenu, text: str, shortcut: str | None, callback) -> QAction:
+    def _add_action(
+        self, menu: QMenu, text: str, shortcut: str | list[str] | None, callback=None
+    ) -> QAction:
         action = QAction(text, self)
         if shortcut:
-            action.setShortcut(QKeySequence(shortcut))
-        action.triggered.connect(callback)
+            shortcuts = [shortcut] if isinstance(shortcut, str) else shortcut
+            action.setShortcuts([QKeySequence(s) for s in shortcuts])
+        if callback:
+            action.triggered.connect(lambda: callback())
         menu.addAction(action)
+        # Shortcuts that only live in the menu bar stop working while it is hidden (full screen)
+        self.addAction(action)
         return action
 
-    def _update_status(
-        self, x: int, y: int, sel_w: int, sel_h: int, img_w: int, img_h: int, zoom: float
-    ) -> None:
+    def _update_status(self, x: int, y: int, sel_w: int, sel_h: int) -> None:
         self._coords_label.setText(f"{x:4d},{y:4d}")
         if sel_w > 0 and sel_h > 0:
             self._selection_label.setText(f"  {sel_w}\xd7{sel_h}")
         else:
             self._selection_label.setText("")
-        self._size_label.setText(f"  {img_w}\xd7{img_h}")
-        self._zoom_label.setText(f"  {int(zoom)}%")
+        self.setWindowModified(self.canvas.has_unsaved_work())
 
-    def _on_zoom_changed(self, zoom: int) -> None:
+    def _on_zoom_changed(self, zoom: float) -> None:
+        self._zoom_label.setText(f"  {round(zoom)}%")
+
+    def _on_image_changed(self) -> None:
+        image = self.canvas.image()
+        self._size_label.setText(f"  {image.width()}\xd7{image.height()}")
+        path = self.canvas.file_path()
+        name = os.path.basename(path) if path else "Untitled"
+        self.setWindowTitle(f"{name}[*] - mypaint")
+        self.setWindowModified(self.canvas.has_unsaved_work())
         if self._thumbnail_window and self._thumbnail_window.isVisible():
-            viewport = self.canvas.viewport().rect()
-            self._thumbnail_window.set_viewport(viewport)
+            self._thumbnail_window.set_image(image)
+        self._on_view_changed()
+
+    def _on_view_changed(self) -> None:
+        if self._h_ruler.isVisible():
+            scale = self.canvas.zoom_level() / 100.0
+            origin = self.canvas.mapFromScene(0, 0)
+            image = self.canvas.image()
+            self._h_ruler.set_params(origin.x(), scale, image.width())
+            self._v_ruler.set_params(origin.y(), scale, image.height())
+        if self._thumbnail_window and self._thumbnail_window.isVisible():
+            self._thumbnail_window.set_viewport(self.canvas.visible_image_rect())
 
     def _on_color1_changed(self, color: QColor) -> None:
         self._color_palette.color1 = color
@@ -411,7 +468,7 @@ class MainWindow(QMainWindow):
         self._size_selector.setFixedWidth(80)
         opts_layout.addWidget(self._size_selector)
 
-        # Inline text toolbar — shown only when editing text (replaces size selector)
+        # Inline text toolbar — shown for the text tool (replaces size selector)
         self._text_inline_frame = QFrame()
         self._text_inline_frame.setVisible(False)
         text_grid = QGridLayout(self._text_inline_frame)
@@ -419,7 +476,9 @@ class MainWindow(QMainWindow):
         text_grid.setSpacing(4)
 
         self._text_font_combo = QComboBox()
-        self._text_font_combo.addItems(QFontDatabase().families())
+        self._text_font_combo.addItems(QFontDatabase.families())
+        self._text_font_combo.setCurrentText(QFontInfo(self._text_tool.font()).family())
+        self._text_font_combo.setMaximumWidth(220)
         self._text_font_combo.currentTextChanged.connect(self._on_text_font_changed)
         text_grid.addWidget(self._text_font_combo, 0, 0, 1, 4)
 
@@ -427,37 +486,43 @@ class MainWindow(QMainWindow):
         text_grid.addWidget(size_label, 1, 0)
         self._text_size_spin = QSpinBox()
         self._text_size_spin.setRange(1, 200)
-        self._text_size_spin.setValue(12)
+        self._text_size_spin.setValue(self._text_tool.font().pointSize())
+        # Otherwise typing "24" already applies (and moves the focus to the canvas) at "2"
+        self._text_size_spin.setKeyboardTracking(False)
         self._text_size_spin.valueChanged.connect(self._on_text_font_changed)
-        text_grid.addWidget(self._text_size_spin, 1, 1)
+        text_grid.addWidget(self._text_size_spin, 1, 1, 1, 3)
 
+        style_row = QHBoxLayout()
         self._text_bold_btn = QToolButton()
         self._text_bold_btn.setText("B")
         self._text_bold_btn.setCheckable(True)
         self._text_bold_btn.setToolTip("Bold")
         self._text_bold_btn.toggled.connect(self._text_tool.set_bold)
-        text_grid.addWidget(self._text_bold_btn, 2, 0)
+        style_row.addWidget(self._text_bold_btn)
 
         self._text_italic_btn = QToolButton()
         self._text_italic_btn.setText("I")
         self._text_italic_btn.setCheckable(True)
         self._text_italic_btn.setToolTip("Italic")
         self._text_italic_btn.toggled.connect(self._text_tool.set_italic)
-        text_grid.addWidget(self._text_italic_btn, 2, 1)
+        style_row.addWidget(self._text_italic_btn)
 
         self._text_underline_btn = QToolButton()
         self._text_underline_btn.setText("U")
         self._text_underline_btn.setCheckable(True)
         self._text_underline_btn.setToolTip("Underline")
         self._text_underline_btn.toggled.connect(self._text_tool.set_underline)
-        text_grid.addWidget(self._text_underline_btn, 2, 2)
+        style_row.addWidget(self._text_underline_btn)
 
         self._text_strikeout_btn = QToolButton()
         self._text_strikeout_btn.setText("S")
         self._text_strikeout_btn.setCheckable(True)
         self._text_strikeout_btn.setToolTip("Strikeout")
         self._text_strikeout_btn.toggled.connect(self._text_tool.set_strikeout)
-        text_grid.addWidget(self._text_strikeout_btn, 2, 3)
+        style_row.addWidget(self._text_strikeout_btn)
+
+        style_row.addStretch()
+        text_grid.addLayout(style_row, 2, 0, 1, 4)
 
         self._text_bg_check = QCheckBox("Transparent")
         self._text_bg_check.setChecked(True)
@@ -510,67 +575,73 @@ class MainWindow(QMainWindow):
         sb.addPermanentWidget(self._size_label)
         sb.addPermanentWidget(self._zoom_label)
 
-    def _show_text_toolbar(self) -> None:
-        self._text_inline_frame.setVisible(True)
-        self._size_selector.setVisible(False)
-        self.canvas.setFocus()
-
-    def _hide_text_toolbar(self) -> None:
-        self._text_inline_frame.setVisible(False)
-        tool_name = self._tool_palette.active_tool
-        size_tools = {"pencil", "brush", "eraser", "line", "curve", "rectangle", "ellipse", "rounded_rect", "polygon", "arrow_right", "arrow_left", "arrow_up", "arrow_down"}
-        self._size_selector.setVisible(tool_name in size_tools)
-
-    def _on_text_editing_started(self) -> None:
-        self._show_text_toolbar()
-
-    def _on_text_editing_finished(self) -> None:
-        self._hide_text_toolbar()
-
     def _on_text_font_changed(self) -> None:
         font = QFont(self._text_font_combo.currentText(), self._text_size_spin.value())
-        if self._text_tool:
-            self._text_tool.set_font(font)
+        self._text_tool.set_font(font)
         self.canvas.setFocus()
 
     def _on_transparent_select_toggled(self, checked: bool) -> None:
         self._select_rect_tool.set_transparent(checked)
         self._select_free_tool.set_transparent(checked)
+        self.canvas.setFocus()
 
     def _on_text_bg_mode(self, checked: bool) -> None:
-        if self._text_tool:
-            self._text_tool.set_background_mode("transparent" if checked else "opaque")
+        self._text_tool.set_background_mode("transparent" if checked else "opaque")
+        self.canvas.setFocus()
 
     def _toggle_fullscreen(self) -> None:
-        self._fullscreen = not self._fullscreen
-        if self._fullscreen:
-            self.showFullScreen()
-            self.menuBar().hide()
-            self.statusBar().hide()
-            for tb in self.findChildren(QToolBar):
-                tb.hide()
-        else:
-            self.showNormal()
-            self.menuBar().show()
-            self.statusBar().show()
-            for tb in self.findChildren(QToolBar):
-                tb.show()
+        """F11. Full screen from the window manager (Super+F) keeps the tools visible."""
+        self._canvas_only = not self.isFullScreen()
+        self.setWindowState(self.windowState() ^ Qt.WindowState.WindowFullScreen)
 
-    def _toggle_thumbnail(self) -> None:
-        self._show_thumbnail = not self._show_thumbnail
-        if self._show_thumbnail:
-            if self._thumbnail_window is None:
-                self._thumbnail_window = ThumbnailWindow()
-            self._thumbnail_window.set_image(self.canvas.image())
-            self._thumbnail_window.show()
-        else:
-            if self._thumbnail_window:
-                self._thumbnail_window.hide()
+    def changeEvent(self, event: QEvent) -> None:
+        # The window manager can also end full screen, without asking us
+        super().changeEvent(event)
+        if event.type() != QEvent.Type.WindowStateChange:
+            return
+        if not self.isFullScreen():
+            self._canvas_only = False
+        hide = self._canvas_only
+        if hide == self._chrome_hidden:
+            return
+        self._chrome_hidden = hide
+        if hide:
+            self._toolbar_was_visible = self._main_toolbar.isVisible()
+        self.menuBar().setVisible(not hide)
+        self.statusBar().setVisible(not hide)
+        self._main_toolbar.setVisible(not hide and self._toolbar_was_visible)
 
-    def _toggle_rulers(self) -> None:
-        self._show_rulers = not self._show_rulers
-        self._h_ruler.setVisible(self._show_rulers)
-        self._v_ruler.setVisible(self._show_rulers)
+    def _show_thumbnail(self, visible: bool) -> None:
+        if self._thumbnail_window is None:
+            self._thumbnail_window = ThumbnailWindow(self)
+            self._thumbnail_window.closed.connect(lambda: self._thumbnail_action.setChecked(False))
+        self._thumbnail_window.setVisible(visible)
+        self._on_image_changed()
+
+    def _show_rulers(self, visible: bool) -> None:
+        self._h_ruler.setVisible(visible)
+        self._v_ruler.setVisible(visible)
+        self._on_view_changed()
+
+    # --- File ----------------------------------------------------------------------------
+
+    def _directory(self) -> str:
+        """Where file dialogs start: next to the current or the most recent file."""
+        path = self.canvas.file_path() or (self._recent_files[0] if self._recent_files else "")
+        return os.path.dirname(path)
+
+    def _load(self, path: str) -> None:
+        image = self._file_service.load_image(path, self)
+        if image is not None:
+            self.canvas.load_image(image, path)
+            self._add_recent_file(path)
+        elif path in self._recent_files:
+            self._recent_files.remove(path)
+            self._save_recent_files()
+
+    def open_path(self, path: str) -> None:
+        if self._maybe_save():
+            self._load(os.path.abspath(path))
 
     def _file_new(self) -> None:
         if self._maybe_save():
@@ -578,26 +649,57 @@ class MainWindow(QMainWindow):
 
     def _file_open(self) -> None:
         if self._maybe_save():
-            image = self._file_service.open_image(self)
-            if image is not None:
-                self.canvas.load_image(image)
+            path = self._file_service.ask_open_path(self, self._directory())
+            if path:
+                self._load(path)
+
+    def _on_file_dropped(self, path: str) -> None:
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Open Image")
+        msg.setText(f"Open {os.path.basename(path)}?")
+        msg.setInformativeText("Choose an action:")
+        open_btn = msg.addButton("Open", QMessageBox.ButtonRole.ActionRole)
+        insert_btn = msg.addButton("Insert into canvas", QMessageBox.ButtonRole.ActionRole)
+        msg.addButton(QMessageBox.StandardButton.Cancel)
+        msg.exec()
+        if msg.clickedButton() == open_btn:
+            self.open_path(path)
+        elif msg.clickedButton() == insert_btn:
+            self._paste(self._file_service.load_image(path, self))
+
+    def _save_to(self, path: str) -> bool:
+        if not self._file_service.save_image(self.canvas.image(), path, self):
+            return False
+        self.canvas.mark_saved(path)
+        self._add_recent_file(path)
+        return True
 
     def _file_save(self) -> bool:
         path = self.canvas.file_path()
-        if path and os.path.exists(path):
-            result = self._file_service.save_image(self, self.canvas.image(), path)
-            if result:
-                self.canvas.set_file_path(result)
-                return True
-        return self._file_save_as()
+        if not path or not can_save(path):
+            return self._file_save_as()
+        self.canvas.commit_pending()
+        return self._save_to(path)
 
     def _file_save_as(self) -> bool:
-        result = self._file_service.save_image(self, self.canvas.image())
-        if result:
-            self.canvas.set_file_path(result)
-            self._add_recent_file(result)
-            return True
-        return False
+        self.canvas.commit_pending()
+        path = self.canvas.file_path()
+        name = os.path.splitext(os.path.basename(path))[0] if path else "Untitled"
+        if path and can_save(path):
+            suggestion = path
+        else:
+            suggestion = os.path.join(self._directory(), name + ".png")
+        path = self._file_service.ask_save_path(self, suggestion)
+        return bool(path) and self._save_to(path)
+
+    # --- Edit ----------------------------------------------------------------------------
+
+    def _selection_tool(self) -> SelectionTool | None:
+        """The active tool, if it is a selection tool with something selected."""
+        tool = self.canvas.active_tool()
+        if isinstance(tool, SelectionTool) and tool.has_selection():
+            return tool
+        return None
 
     def _edit_undo(self) -> None:
         self.canvas.undo()
@@ -606,136 +708,147 @@ class MainWindow(QMainWindow):
         self.canvas.redo()
 
     def _edit_copy(self) -> None:
-        image = self._select_rect_tool.copy_selection()
-        if image is None:
+        if self._text_tool.is_editing():
+            self._clipboard_service.copy_text(self._text_tool.text())
+            return
+        selection = self._selection_tool()
+        if selection:
+            image = selection.copy_selection()
+        else:
+            self.canvas.commit_pending()
             image = self.canvas.image().copy()
         self._clipboard_service.copy_image(image)
 
     def _edit_cut(self) -> None:
-        image = self._select_rect_tool.cut_selection()
-        if image:
-            self._clipboard_service.copy_image(image)
-            self.canvas.commit_drawing()
+        if self._text_tool.is_editing():
+            self._clipboard_service.copy_text(self._text_tool.cut_text())
+            return
+        selection = self._selection_tool()
+        if selection:
+            self._clipboard_service.copy_image(selection.cut_selection())
+
+    def _paste(self, image: QImage | None) -> None:
+        """Float `image` as a new selection, growing the canvas if it does not fit."""
+        if image is None:
+            return
+        self._select_tool("select_rect")
+        canvas_size = self.canvas.image().size()
+        needed = canvas_size.expandedTo(image.size())
+        if needed != canvas_size:
+            self.canvas.resize_canvas(needed.width(), needed.height())
+        self._select_rect_tool.paste_selection(image)
 
     def _edit_paste(self) -> None:
-        image = self._clipboard_service.paste_image()
-        if image is not None:
-            self.canvas.set_active_tool("select_rect")
-            self._tool_palette.set_active_tool("select_rect")
-            self._select_rect_tool.paste_selection(image)
+        if self._text_tool.is_editing():
+            self._text_tool.insert_text(self._clipboard_service.paste_text())
+        else:
+            self._paste(self._clipboard_service.paste_image())
 
     def _edit_paste_from_file(self) -> None:
-        image = self._file_service.open_image(self)
-        if image is not None:
-            self.canvas.set_active_tool("select_rect")
-            self._tool_palette.set_active_tool("select_rect")
-            self._select_rect_tool.paste_selection(image)
+        path = self._file_service.ask_open_path(self, self._directory())
+        if path:
+            self._paste(self._file_service.load_image(path, self))
 
     def _edit_select_all(self) -> None:
-        self.canvas.set_active_tool("select_rect")
-        self._tool_palette.set_active_tool("select_rect")
+        if self._text_tool.is_editing():
+            self._text_tool.select_all()
+            return
+        self._select_tool("select_rect")
         self._select_rect_tool.select_all()
 
     def _edit_invert_selection(self) -> None:
-        self._select_rect_tool.invert_selection()
+        if not self._selection_tool():
+            self._select_tool("select_rect")
+        self.canvas.active_tool().invert_selection()
 
     def _edit_delete(self) -> None:
-        self._select_rect_tool.delete_selection()
+        selection = self._selection_tool()
+        if selection:
+            selection.delete_selection()
+
+    # --- Image ---------------------------------------------------------------------------
+
+    def _transform(self, operation) -> None:
+        """Apply `operation` to the selection if there is one, otherwise to the whole image."""
+        selection = self._selection_tool()
+        if selection:
+            selection.transform_selection(operation)
+        else:
+            self.canvas.commit_pending()
+            self.canvas.apply_image(operation(self.canvas.image()))
 
     def _image_flip_h(self) -> None:
-        self.canvas.set_active_tool("pencil")
-        img = self.canvas.image().copy()
-        img = img.mirrored(True, False)
-        self.canvas.set_image_direct(img)
-        self.canvas._undo.push_state(self.canvas.image().copy())
+        self._transform(lambda img: img.flipped(Qt.Orientation.Horizontal))
 
     def _image_flip_v(self) -> None:
-        self.canvas.set_active_tool("pencil")
-        img = self.canvas.image().copy()
-        img = img.mirrored(False, True)
-        self.canvas.set_image_direct(img)
-        self.canvas._undo.push_state(self.canvas.image().copy())
+        self._transform(lambda img: img.flipped(Qt.Orientation.Vertical))
 
     def _image_rotate_cw(self) -> None:
-        self.canvas.set_active_tool("pencil")
-        img = self.canvas.image()
-        transform = QTransform().rotate(90)
-        result = img.transformed(transform, Qt.TransformationMode.SmoothTransformation)
-        self.canvas.set_image_direct(result)
-        self.canvas._undo.push_state(self.canvas.image().copy())
+        self._transform(lambda img: img.transformed(QTransform().rotate(90)))
 
     def _image_rotate_ccw(self) -> None:
-        self.canvas.set_active_tool("pencil")
-        img = self.canvas.image()
-        transform = QTransform().rotate(-90)
-        result = img.transformed(transform, Qt.TransformationMode.SmoothTransformation)
-        self.canvas.set_image_direct(result)
-        self.canvas._undo.push_state(self.canvas.image().copy())
+        self._transform(lambda img: img.transformed(QTransform().rotate(-90)))
 
     def _image_rotate_180(self) -> None:
-        self.canvas.set_active_tool("pencil")
-        img = self.canvas.image()
-        transform = QTransform().rotate(180)
-        result = img.transformed(transform, Qt.TransformationMode.SmoothTransformation)
-        self.canvas.set_image_direct(result)
-        self.canvas._undo.push_state(self.canvas.image().copy())
+        self._transform(lambda img: img.transformed(QTransform().rotate(180)))
 
     def _image_resize(self) -> None:
-        dialog = ResizeDialog(
-            self.canvas.image().width(),
-            self.canvas.image().height(),
-            self,
-        )
-        if dialog.exec():
-            data = dialog.result_data()
-            if data:
-                self.canvas.set_active_tool("pencil")
-                if data["skew_h"] != 0 or data["skew_v"] != 0:
-                    img = self.canvas.image()
-                    transform = QTransform()
-                    transform.shear(
-                        data["skew_h"] / 100.0,
-                        data["skew_v"] / 100.0,
-                    )
-                    self.canvas.set_image_direct(
-                        img.transformed(transform, Qt.TransformationMode.SmoothTransformation)
-                    )
-                if (
-                    data["width"] != self.canvas.image().width()
-                    or data["height"] != self.canvas.image().height()
-                ):
-                    self.canvas.resize_image(data["width"], data["height"])
+        self.canvas.commit_pending()
+        image = self.canvas.image()
+        dialog = ResizeDialog(image.width(), image.height(), self)
+        if not dialog.exec():
+            return
+        data = dialog.result_data()
+        size = QSize(data["width"], data["height"])
+        skew_h, skew_v = data["skew_h"], data["skew_v"]
+        if size == image.size() and not skew_h and not skew_v:
+            return
+
+        smooth = Qt.TransformationMode.SmoothTransformation
+        if size != image.size():
+            image = image.scaled(size, Qt.AspectRatioMode.IgnoreAspectRatio, smooth)
+        # One after the other: a combined 45/45 degree shear would flatten the picture to a line
+        for shear in ((skew_h, 0), (0, skew_v)):
+            if any(shear):
+                x, y = (math.tan(math.radians(angle)) for angle in shear)
+                image = flattened(image.transformed(QTransform().shear(x, y), smooth))
+        self.canvas.apply_image(image)
 
     def _image_crop(self) -> None:
-        rect = self._select_rect_tool._selection_rect
-        if rect.isValid() and rect.width() > 0 and rect.height() > 0:
+        selection = self._selection_tool()
+        if selection:
+            rect = selection.selection_rect()
+            selection.commit_pending()
             self.canvas.crop_image(rect)
-            self._select_rect_tool.reset_selection()
         else:
             QMessageBox.information(self, "Crop", "No selection to crop.")
 
     def _image_properties(self) -> None:
-        dialog = PropertiesDialog(
-            self.canvas.image().width(),
-            self.canvas.image().height(),
-            self.canvas.file_path(),
-            self,
-        )
-        if dialog.exec():
-            data = dialog.result_data()
-            if data:
-                if (
-                    data["width"] != self.canvas.image().width()
-                    or data["height"] != self.canvas.image().height()
-                ):
-                    self.canvas.resize_image(data["width"], data["height"])
+        self.canvas.commit_pending()
+        size = self.canvas.image().size()
+        dialog = PropertiesDialog(size.width(), size.height(), self.canvas.file_path(), self)
+        if not dialog.exec():
+            return
+        data = dialog.result_data()
+        new_size = QSize(data["width"], data["height"])
+        if data["black_and_white"]:
+            image = flattened(self.canvas.image(), new_size)
+            self.canvas.apply_image(
+                image.convertToFormat(
+                    QImage.Format.Format_Mono, Qt.ImageConversionFlag.ThresholdDither
+                )
+            )
+        elif new_size != size:
+            self.canvas.resize_canvas(new_size.width(), new_size.height())
 
     def _color_edit(self) -> None:
-        from PySide6.QtWidgets import QColorDialog
-
         color = QColorDialog.getColor(self.canvas.color1, self, "Edit Color")
         if color.isValid():
             self.canvas.color1 = color
+
+    def _swap_colors(self) -> None:
+        color1, color2 = self.canvas.color1, self.canvas.color2
+        self.canvas.color1, self.canvas.color2 = color2, color1
 
     def _show_about(self) -> None:
         QMessageBox.about(
@@ -746,35 +859,29 @@ class MainWindow(QMainWindow):
             "PySide6 \xb7 Python \xb7 Wayland Native",
         )
 
-    def _add_recent_file(self, path: str | None) -> None:
-        if not path:
-            return
+    def _add_recent_file(self, path: str) -> None:
         if path in self._recent_files:
             self._recent_files.remove(path)
         self._recent_files.insert(0, path)
-        if len(self._recent_files) > 4:
-            self._recent_files = self._recent_files[:4]
+        del self._recent_files[MAX_RECENT_FILES:]
+        self._save_recent_files()
+
+    def _save_recent_files(self) -> None:
+        QSettings().setValue("recentFiles", self._recent_files)
         self._update_recent_menu()
 
     def _update_recent_menu(self) -> None:
         self._recent_menu.clear()
         for path in self._recent_files:
-            action = QAction(path, self)
-            action.triggered.connect(lambda checked, p=path: self._open_recent(p))
-            self._recent_menu.addAction(action)
+            # A single & would turn into a mnemonic
+            action = self._recent_menu.addAction(path.replace("&", "&&"))
+            action.triggered.connect(lambda checked=False, p=path: self.open_path(p))
         if not self._recent_files:
             self._recent_menu.addAction("(No recent files)").setEnabled(False)
 
-    def _open_recent(self, path: str) -> None:
-        if self._maybe_save():
-            from PySide6.QtGui import QImage
-
-            image = QImage(path)
-            if not image.isNull():
-                self.canvas.load_image(image, path)
-
     def _maybe_save(self) -> bool:
-        if not self.canvas.is_dirty():
+        """Offer to save changes. False if the user wants to stay with the current image."""
+        if not self.canvas.has_unsaved_work():
             return True
         msg = QMessageBox(self)
         msg.setWindowTitle("mypaint")

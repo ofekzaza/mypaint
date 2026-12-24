@@ -1,7 +1,8 @@
 [Desktop Entry]
 Name=mypaint
 Comment=MS Paint clone for Linux
-Exec=mypaint
+Exec=mypaint %f
+MimeType=image/png;image/jpeg;image/bmp;image/gif;image/webp;image/svg+xml;
 Icon=mypaint
 Terminal=false
 Type=Application

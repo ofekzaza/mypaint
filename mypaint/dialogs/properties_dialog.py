@@ -44,12 +44,11 @@ class PropertiesDialog(QDialog):
         if total_pixels > 0:
             megapixels = total_pixels / 1_000_000
             info_layout.addRow("Megapixels:", QLabel(f"{megapixels:.2f} MP"))
-        info_layout.addRow("DPI:", QLabel("96 (default)"))
         info_layout.addRow("Color Depth:", QLabel("32-bit (ARGB)"))
 
         layout.addWidget(info_group)
 
-        edit_group = QGroupBox("Edit Properties")
+        edit_group = QGroupBox("Canvas")
         edit_layout = QFormLayout(edit_group)
 
         self._width_spin = QSpinBox()
@@ -61,15 +60,6 @@ class PropertiesDialog(QDialog):
         self._height_spin.setRange(1, 10000)
         self._height_spin.setValue(self._original_height)
         edit_layout.addRow("Height (px):", self._height_spin)
-
-        self._dpi_spin = QSpinBox()
-        self._dpi_spin.setRange(1, 1200)
-        self._dpi_spin.setValue(96)
-        edit_layout.addRow("DPI:", self._dpi_spin)
-
-        self._units_combo = QComboBox()
-        self._units_combo.addItems(["Pixels", "Inches", "Centimeters"])
-        edit_layout.addRow("Units:", self._units_combo)
 
         self._color_mode = QComboBox()
         self._color_mode.addItems(["Color (ARGB)", "Black and White"])
@@ -88,9 +78,7 @@ class PropertiesDialog(QDialog):
         self._result = {
             "width": self._width_spin.value(),
             "height": self._height_spin.value(),
-            "dpi": self._dpi_spin.value(),
-            "units": self._units_combo.currentText(),
-            "color_mode": self._color_mode.currentText(),
+            "black_and_white": self._color_mode.currentIndex() == 1,
         }
         self.accept()
 

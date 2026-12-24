@@ -1,13 +1,15 @@
-from PySide6.QtCore import QRect, QRectF, Qt
+from PySide6.QtCore import QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QWidget
 
 
 class ThumbnailWindow(QWidget):
+    closed = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Thumbnail")
-        self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.Dialog)
+        self.setWindowFlags(Qt.WindowType.Tool)
         self.setFixedSize(256, 256)
         self._image: QImage | None = None
         self._viewport_rect: QRect = QRect()
@@ -16,7 +18,12 @@ class ThumbnailWindow(QWidget):
         self._image = image
         self.update()
 
+    def closeEvent(self, event) -> None:
+        super().closeEvent(event)
+        self.closed.emit()
+
     def set_viewport(self, rect: QRect) -> None:
+        """Part of the image visible in the main window, in image pixels."""
         self._viewport_rect = rect
         self.update()
 

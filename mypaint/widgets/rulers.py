@@ -1,78 +1,73 @@
+import math
+
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
+
+RULER_SIZE = 20
+MIN_LABEL_SPACING = 50  # screen pixels
+INTERVALS = [5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
 
 
 class Ruler(QWidget):
     def __init__(self, orientation: Qt.Orientation, parent=None):
         super().__init__(parent)
         self._orientation = orientation
-        self._offset = 0
+        self._origin = 0.0
         self._scale = 1.0
         self._length = 0
-        self.setMinimumSize(20, 20)
+        if orientation == Qt.Orientation.Horizontal:
+            self.setFixedHeight(RULER_SIZE)
+        else:
+            self.setFixedWidth(RULER_SIZE)
 
-    def set_params(self, offset: float, scale: float, length: int) -> None:
-        self._offset = offset
+    def set_params(self, origin: float, scale: float, length: int) -> None:
+        """`origin`: where image pixel 0 is on screen. `length`: image size in pixels."""
+        self._origin = origin
         self._scale = scale
         self._length = length
         self.update()
 
-    def minimumSizeHint(self) -> QSize:
-        return QSize(20, 20)
-
     def sizeHint(self) -> QSize:
-        return QSize(200, 20) if self._orientation == Qt.Orientation.Horizontal else QSize(20, 200)
+        return QSize(RULER_SIZE, RULER_SIZE)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         painter.fillRect(self.rect(), QColor(240, 240, 240))
-        painter.setPen(QPen(QColor(128, 128, 128), 1))
-        painter.drawRect(0, 0, self.width() - 1, self.height() - 1)
+        painter.setFont(QFont("Sans", 7))
 
-        tick_length = 3
-        sub_ticks = 5
-        major_interval = 50 * self._scale
-        if major_interval < 20:
-            major_interval = 20 * self._scale
-        if major_interval < 5:
-            return
+        horizontal = self._orientation == Qt.Orientation.Horizontal
+        extent = self.width() if horizontal else self.height()
+        interval = next(
+            (i for i in INTERVALS if i * self._scale >= MIN_LABEL_SPACING), INTERVALS[-1]
+        )
+        tick = interval // 5
 
-        step = max(1, int(major_interval / sub_ticks))
-
+        first = max(0, math.floor(-self._origin / self._scale / tick) * tick)
+        last = min(self._length, math.ceil((extent - self._origin) / self._scale))
         painter.setPen(QPen(QColor(80, 80, 80), 1))
-
-        if self._orientation == Qt.Orientation.Horizontal:
-            end = min(self._length, self.width())
-            x = int(-self._offset % step)
-            while x < end:
-                val = int((x + self._offset) / step) * step
-                if val % int(major_interval) == 0 and val > 0:
-                    painter.drawLine(x, self.height(), x, self.height() - tick_length - 5)
-                    painter.setFont(QFont("Sans", 7))
-                    painter.drawText(x + 2, 10, str(int(val / self._scale)))
-                    painter.setPen(QPen(QColor(80, 80, 80), 1))
-                else:
-                    painter.drawLine(x, self.height(), x, self.height() - tick_length)
-                x += step
-        else:
-            end = min(self._length, self.height())
-            y = int(-self._offset % step)
-            while y < end:
-                val = int((y + self._offset) / step) * step
-                if val % int(major_interval) == 0 and val > 0:
-                    painter.drawLine(self.width(), y, self.width() - tick_length - 5, y)
-                    painter.setFont(QFont("Sans", 7))
+        for value in range(first, last + 1, tick):
+            at = round(self._origin + value * self._scale)
+            major = value % interval == 0
+            size = 8 if major else 3
+            if horizontal:
+                painter.drawLine(at, RULER_SIZE, at, RULER_SIZE - size)
+                if major:
+                    painter.drawText(at + 2, 10, str(value))
+            else:
+                painter.drawLine(RULER_SIZE, at, RULER_SIZE - size, at)
+                if major:
                     painter.save()
-                    painter.translate(12, y + 2)
+                    painter.translate(10, at - 2)
                     painter.rotate(-90)
-                    painter.drawText(0, 0, str(int(val / self._scale)))
+                    painter.drawText(0, 0, str(value))
                     painter.restore()
-                    painter.setPen(QPen(QColor(80, 80, 80), 1))
-                else:
-                    painter.drawLine(self.width(), y, self.width() - tick_length, y)
-                y += step
+
+        painter.setPen(QPen(QColor(128, 128, 128), 1))
+        if horizontal:
+            painter.drawLine(0, RULER_SIZE - 1, extent, RULER_SIZE - 1)
+        else:
+            painter.drawLine(RULER_SIZE - 1, 0, RULER_SIZE - 1, extent)
 
 
 class HRuler(Ruler):

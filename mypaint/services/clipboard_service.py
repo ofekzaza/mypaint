@@ -4,6 +4,8 @@ from PySide6.QtCore import QByteArray
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
+from mypaint.services.file_service import FileService, can_open
+
 
 class ClipboardService:
     def __init__(self):
@@ -18,11 +20,25 @@ class ClipboardService:
 
     def paste_image(self) -> QImage | None:
         mime = self._clipboard.mimeData()
+        if mime is None:
+            return None
         if mime.hasImage():
-            return self._clipboard.image()
+            image = self._clipboard.image()
+            if not image.isNull():
+                return image
+        # An image file copied in a file manager
+        for url in mime.urls():
+            if can_open(url.toLocalFile()):
+                return FileService.load_image(url.toLocalFile())
         if self._wayland_fallback:
             return self._wayland_paste_fallback()
         return None
+
+    def copy_text(self, text: str) -> None:
+        self._clipboard.setText(text)
+
+    def paste_text(self) -> str:
+        return self._clipboard.text()
 
     def _wayland_copy_fallback(self, image: QImage) -> None:
         try:
@@ -62,6 +78,4 @@ class ClipboardService:
 
     def has_image(self) -> bool:
         mime = self._clipboard.mimeData()
-        if mime.hasImage():
-            return True
-        return False
+        return mime is not None and mime.hasImage()

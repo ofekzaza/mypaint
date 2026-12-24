@@ -1,15 +1,19 @@
 import os
-from PySide6.QtCore import QBuffer, QByteArray, QSize, Qt
-from PySide6.QtGui import QImage, QPainter
+
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QImage, QImageReader, QPainter
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
+OPEN_EXTENSIONS = ("png", "jpg", "jpeg", "bmp", "gif", "webp", "svg")
+
 SUPPORTED_OPEN_FORMATS = [
+    f"All Images ({' '.join('*.' + ext for ext in OPEN_EXTENSIONS)})",
     "PNG (*.png)",
     "BMP (*.bmp)",
     "JPEG (*.jpg *.jpeg)",
     "SVG (*.svg)",
-    "All Images (*.png *.bmp *.jpg *.jpeg *.svg)",
+    "All Files (*)",
 ]
 
 SUPPORTED_SAVE_FORMATS: dict[str, str] = {
@@ -18,36 +22,57 @@ SUPPORTED_SAVE_FORMATS: dict[str, str] = {
     "JPEG (*.jpg *.jpeg)": "jpg",
 }
 
-# Map from format extension to the preferred filter key
-EXT_TO_FILTER: dict[str, str] = {
-    "png": "PNG (*.png)",
-    "bmp": "BMP (*.bmp)",
-    "jpg": "JPEG (*.jpg *.jpeg)",
-    "jpeg": "JPEG (*.jpg *.jpeg)",
-    "svg": "SVG (*.svg)",
-}
+SAVE_EXTENSIONS = ("png", "bmp", "jpg", "jpeg")
+JPEG_QUALITY = 95
+
+
+def _extension(path: str) -> str:
+    return os.path.splitext(path)[1].lstrip(".").lower()
+
+
+def can_open(path: str) -> bool:
+    return _extension(path) in OPEN_EXTENSIONS
+
+
+def can_save(path: str) -> bool:
+    return _extension(path) in SAVE_EXTENSIONS
+
+
+def flattened(image: QImage, size: QSize | None = None) -> QImage:
+    """`image` on a white background, for formats without transparency."""
+    result = QImage(size or image.size(), QImage.Format.Format_RGB32)
+    result.fill(Qt.GlobalColor.white)
+    painter = QPainter(result)
+    painter.drawImage(0, 0, image)
+    painter.end()
+    return result
 
 
 class FileService:
     @staticmethod
-    def open_image(parent=None) -> QImage | None:
-        filter_str = ";;".join(SUPPORTED_OPEN_FORMATS)
+    def ask_open_path(parent=None, directory: str = "") -> str | None:
         file_path, _ = QFileDialog.getOpenFileName(
-            parent,
-            "Open Image",
-            "",
-            filter_str,
+            parent, "Open Image", directory, ";;".join(SUPPORTED_OPEN_FORMATS)
         )
-        if not file_path:
-            return None
+        return file_path or None
 
-        if file_path.lower().endswith(".svg"):
+    @staticmethod
+    def load_image(file_path: str, parent=None) -> QImage | None:
+        """Read an image, telling the user if that fails."""
+        if _extension(file_path) == "svg":
             return FileService._load_svg(file_path, parent)
 
-        image = QImage(file_path)
+        reader = QImageReader(file_path)
+        reader.setAutoTransform(True)  # photos may be stored rotated
+        reader.setDecideFormatFromContent(True)
+        image = reader.read()
         if image.isNull():
-            QMessageBox.warning(parent, "Error", f"Could not load image: {file_path}")
+            QMessageBox.warning(
+                parent, "Error", f"Could not load image: {file_path}\n{reader.errorString()}"
+            )
             return None
+        # Qt sets this to 2 for names like icon@2x.png, which would shift all drawing
+        image.setDevicePixelRatio(1)
         return image
 
     @staticmethod
@@ -67,39 +92,37 @@ class FileService:
         return image
 
     @staticmethod
-    def save_image(
-        parent, image: QImage, file_path: str | None = None, format_hint: str | None = None
-    ) -> str | None:
-        if file_path is None:
-            filter_str = ";;".join(SUPPORTED_SAVE_FORMATS.keys())
-            file_path, selected_filter = QFileDialog.getSaveFileName(
+    def ask_save_path(parent=None, suggestion: str = "") -> str | None:
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            parent, "Save Image", suggestion, ";;".join(SUPPORTED_SAVE_FORMATS)
+        )
+        if not file_path:
+            return None
+        if can_save(file_path):
+            return file_path
+
+        file_path += "." + SUPPORTED_SAVE_FORMATS.get(selected_filter, "png")
+        # The dialog only asked about the name without the extension
+        if os.path.exists(file_path):
+            answer = QMessageBox.question(
                 parent,
                 "Save Image",
-                "",
-                filter_str,
+                f"{os.path.basename(file_path)} already exists.\nDo you want to replace it?",
             )
-            if not file_path:
+            if answer != QMessageBox.StandardButton.Yes:
                 return None
-
-            img_format = SUPPORTED_SAVE_FORMATS.get(selected_filter, "png")
-            ext = "." + img_format
-            if not file_path.lower().endswith(ext):
-                file_path += ext
-        else:
-            ext = file_path.rsplit(".", 1)[-1].lower() if "." in file_path else "png"
-            img_format = format_hint or ext
-
-        result = image.save(file_path, img_format.upper())
-        if not result:
-            QMessageBox.warning(parent, "Error", f"Could not save image: {file_path}")
-            return None
         return file_path
 
     @staticmethod
-    def image_to_bytes(image: QImage, fmt: str = "PNG") -> QByteArray:
-        data = QByteArray()
-        buffer = QBuffer(data)
-        buffer.open(QBuffer.OpenModeFlag.WriteOnly)
-        image.save(buffer, fmt)
-        buffer.close()
-        return data
+    def save_image(image: QImage, file_path: str, parent=None) -> bool:
+        """Write an image, telling the user if that fails."""
+        extension = _extension(file_path)
+        quality = -1
+        if extension != "png":
+            image = flattened(image)
+        if extension in ("jpg", "jpeg"):
+            quality = JPEG_QUALITY
+        if not image.save(file_path, extension.upper(), quality):
+            QMessageBox.warning(parent, "Error", f"Could not save image: {file_path}")
+            return False
+        return True

@@ -14,6 +14,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+# The picture grows without bound as this gets closer to 90 degrees
+MAX_SKEW = 60
+MAX_SIZE = 10000
+
 
 class ResizeDialog(QDialog):
     def __init__(self, image_width: int, image_height: int, parent=None):
@@ -24,6 +28,7 @@ class ResizeDialog(QDialog):
         )
         self._original_width = image_width
         self._original_height = image_height
+        self._max_size = max(MAX_SIZE, image_width, image_height)
         self._result = None
         self._setup_ui()
 
@@ -45,19 +50,20 @@ class ResizeDialog(QDialog):
         method_layout.addStretch()
         resize_layout.addLayout(method_layout)
 
-        dims_layout = QHBoxLayout()
+        self._pixels_widget = QWidget()
+        dims_layout = QHBoxLayout(self._pixels_widget)
         dims_layout.addWidget(QLabel("Horizontal:"))
         self._width_spin = QSpinBox()
-        self._width_spin.setRange(1, 10000)
+        self._width_spin.setRange(1, self._max_size)
         self._width_spin.setValue(self._original_width)
         dims_layout.addWidget(self._width_spin)
 
         dims_layout.addWidget(QLabel("Vertical:"))
         self._height_spin = QSpinBox()
-        self._height_spin.setRange(1, 10000)
+        self._height_spin.setRange(1, self._max_size)
         self._height_spin.setValue(self._original_height)
         dims_layout.addWidget(self._height_spin)
-        resize_layout.addLayout(dims_layout)
+        resize_layout.addWidget(self._pixels_widget)
 
         self._aspect_ratio = QCheckBox("Maintain aspect ratio")
         self._aspect_ratio.setChecked(True)
@@ -91,7 +97,7 @@ class ResizeDialog(QDialog):
 
         skew_layout.addWidget(QLabel("Horizontal:"))
         self._skew_horizontal = QSlider(Qt.Orientation.Horizontal)
-        self._skew_horizontal.setRange(-89, 89)
+        self._skew_horizontal.setRange(-MAX_SKEW, MAX_SKEW)
         self._skew_horizontal.setValue(0)
         self._skew_horizontal.setTickPosition(QSlider.TickPosition.TicksBelow)
         skew_layout.addWidget(self._skew_horizontal)
@@ -100,7 +106,7 @@ class ResizeDialog(QDialog):
 
         skew_layout.addWidget(QLabel("Vertical:"))
         self._skew_vertical = QSlider(Qt.Orientation.Horizontal)
-        self._skew_vertical.setRange(-89, 89)
+        self._skew_vertical.setRange(-MAX_SKEW, MAX_SKEW)
         self._skew_vertical.setValue(0)
         self._skew_vertical.setTickPosition(QSlider.TickPosition.TicksBelow)
         skew_layout.addWidget(self._skew_vertical)
@@ -116,9 +122,7 @@ class ResizeDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-        self._percentage_radio.toggled.connect(
-            lambda checked: self._percentage_widget.setVisible(checked)
-        )
+        self._percentage_radio.toggled.connect(self._on_method_changed)
         self._aspect_ratio.toggled.connect(self._on_aspect_toggled)
         self._width_spin.valueChanged.connect(self._on_width_changed)
         self._height_spin.valueChanged.connect(self._on_height_changed)
@@ -128,65 +132,75 @@ class ResizeDialog(QDialog):
         self._percentage_width.valueChanged.connect(self._on_pct_width_changed)
         self._percentage_height.valueChanged.connect(self._on_pct_height_changed)
 
+    @staticmethod
+    def _set_silently(spin: QSpinBox, value: float) -> None:
+        spin.blockSignals(True)
+        spin.setValue(max(1, round(value)))
+        spin.blockSignals(False)
+
+    # The pixel fields always hold the size to use; percentages are only a way to enter it.
+
+    def _set_size(self, width: float, height: float) -> bool:
+        """Put a size in the pixel fields. False if it had to be made smaller to be allowed."""
+        fits = width <= self._max_size and height <= self._max_size
+        if not fits and self._aspect_ratio.isChecked():
+            shrink = self._max_size / max(width, height)
+            width, height = width * shrink, height * shrink
+        self._set_silently(self._width_spin, width)
+        self._set_silently(self._height_spin, height)
+        return fits
+
+    def _show_percentages(self) -> None:
+        self._set_silently(
+            self._percentage_width, 100 * self._width_spin.value() / self._original_width
+        )
+        self._set_silently(
+            self._percentage_height, 100 * self._height_spin.value() / self._original_height
+        )
+
+    def _on_method_changed(self, percentage: bool) -> None:
+        if percentage:
+            self._show_percentages()
+        self._percentage_widget.setVisible(percentage)
+        self._pixels_widget.setVisible(not percentage)
+
     def _on_aspect_toggled(self, checked: bool) -> None:
         if checked:
             self._on_width_changed(self._width_spin.value())
+            self._show_percentages()
 
     def _on_width_changed(self, value: int) -> None:
         if self._aspect_ratio.isChecked():
-            ratio = self._original_height / self._original_width
-            self._height_spin.blockSignals(True)
-            self._height_spin.setValue(max(1, int(value * ratio)))
-            self._height_spin.blockSignals(False)
+            self._set_size(value, value * self._original_height / self._original_width)
 
     def _on_height_changed(self, value: int) -> None:
         if self._aspect_ratio.isChecked():
-            ratio = self._original_width / self._original_height
-            self._width_spin.blockSignals(True)
-            self._width_spin.setValue(max(1, int(value * ratio)))
-            self._width_spin.blockSignals(False)
+            self._set_size(value * self._original_width / self._original_height, value)
 
     def _on_pct_width_changed(self, value: int) -> None:
         if self._aspect_ratio.isChecked():
-            self._percentage_height.blockSignals(True)
-            self._percentage_height.setValue(value)
-            self._percentage_height.blockSignals(False)
-            w = int(self._original_width * value / 100)
-            self._width_spin.blockSignals(True)
-            self._width_spin.setValue(max(1, w))
-            self._width_spin.blockSignals(False)
-            h = int(self._original_height * value / 100)
-            self._height_spin.blockSignals(True)
-            self._height_spin.setValue(max(1, h))
-            self._height_spin.blockSignals(False)
+            self._set_silently(self._percentage_height, value)
+        self._on_percentage_changed()
 
     def _on_pct_height_changed(self, value: int) -> None:
         if self._aspect_ratio.isChecked():
-            self._percentage_width.blockSignals(True)
-            self._percentage_width.setValue(value)
-            self._percentage_width.blockSignals(False)
-            w = int(self._original_width * value / 100)
-            self._width_spin.blockSignals(True)
-            self._width_spin.setValue(max(1, w))
-            self._width_spin.blockSignals(False)
-            h = int(self._original_height * value / 100)
-            self._height_spin.blockSignals(True)
-            self._height_spin.setValue(max(1, h))
-            self._height_spin.blockSignals(False)
+            self._set_silently(self._percentage_width, value)
+        self._on_percentage_changed()
+
+    def _on_percentage_changed(self) -> None:
+        fits = self._set_size(
+            self._original_width * self._percentage_width.value() / 100,
+            self._original_height * self._percentage_height.value() / 100,
+        )
+        if not fits:
+            self._show_percentages()
 
     def _accept(self) -> None:
-        use_pixels = self._pixels_radio.isChecked()
-        if use_pixels:
-            w = self._width_spin.value()
-            h = self._height_spin.value()
-        else:
-            w = int(self._original_width * self._percentage_width.value() / 100)
-            h = int(self._original_height * self._percentage_height.value() / 100)
         skew_h = self._skew_horizontal.value()
         skew_v = self._skew_vertical.value()
         self._result = {
-            "width": max(1, w),
-            "height": max(1, h),
+            "width": self._width_spin.value(),
+            "height": self._height_spin.value(),
             "skew_h": skew_h,
             "skew_v": skew_v,
         }
