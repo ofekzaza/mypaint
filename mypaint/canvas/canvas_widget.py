@@ -14,12 +14,18 @@ from PySide6.QtGui import (
     QTransform,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QFrame, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView
+from PySide6.QtWidgets import (
+    QFrame,
+    QGraphicsPixmapItem,
+    QGraphicsScene,
+    QGraphicsView,
+    QScrollBar,
+)
 
 from mypaint.canvas.image_buffer import ImageBuffer
 from mypaint.canvas.undo_manager import UndoManager
 from mypaint.services.file_service import can_open
-from mypaint.services.theme_service import ThemeService
+from mypaint.services.theme_service import theme
 
 ZOOM_LEVELS = [10, 25, 50, 100, 200, 400, 800, 1600, 3200]
 PIXEL_GRID_ZOOM = 800
@@ -31,6 +37,18 @@ CANVAS_HANDLE_GAP = 6
 CANVAS_HANDLE_REACH = 3  # extra room around a handle that still grabs it
 CANVAS_MARGIN = 18
 
+PAPER = QColor(255, 255, 255)  # shows through see-through parts of the picture
+
+
+class QuietScrollBar(QScrollBar):
+    """Keeps its place but shows nothing while there is nothing to scroll."""
+
+    def paintEvent(self, event) -> None:
+        if self.minimum() == self.maximum():
+            QPainter(self).fillRect(self.rect(), theme().workspace)
+        else:
+            super().paintEvent(event)
+
 
 class CanvasWidget(QGraphicsView):
     color1_changed = Signal(QColor)
@@ -40,6 +58,7 @@ class CanvasWidget(QGraphicsView):
     image_changed = Signal()  # pixels, size, file path or saved state changed
     view_changed = Signal()  # scrolled, zoomed or resized
     file_dropped = Signal(str)
+    mouse_moved = Signal(object)  # position in the viewport, None when the mouse left
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -69,8 +88,9 @@ class CanvasWidget(QGraphicsView):
         self._fit_to_window = False
         self._file_path: str | None = None
 
-        self._theme = ThemeService()
         self._panning = False
+        self._space_held = False
+        self._show_grid = True
         self._pan_start = QPoint()
         self._status_pos = QPoint()
         self._mouse_pos: QPointF | None = None  # viewport position, None when outside
@@ -99,6 +119,9 @@ class CanvasWidget(QGraphicsView):
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate)
         self.setOptimizationFlag(QGraphicsView.OptimizationFlag.DontAdjustForAntialiasing, True)
 
+        # Always there: bars that come and go would move the picture while it is resized
+        self.setHorizontalScrollBar(QuietScrollBar(Qt.Orientation.Horizontal))
+        self.setVerticalScrollBar(QuietScrollBar(Qt.Orientation.Vertical))
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
 
@@ -106,10 +129,11 @@ class CanvasWidget(QGraphicsView):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-        self.update_background()
+        self._update_background()
+        theme().changed.connect(self._update_background)
 
-    def update_background(self) -> None:
-        self.setBackgroundBrush(QBrush(self._theme.workspace_color()))
+    def _update_background(self) -> None:
+        self.setBackgroundBrush(QBrush(theme().workspace))
 
     # --- Tools ---------------------------------------------------------------------------
 
@@ -133,7 +157,9 @@ class CanvasWidget(QGraphicsView):
             self._active_tool.commit_pending()
 
     def _reset_cursor(self) -> None:
-        if self._active_tool:
+        if self._space_held:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        elif self._active_tool:
             self.setCursor(self._active_tool.cursor())
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -169,9 +195,16 @@ class CanvasWidget(QGraphicsView):
     def image(self) -> QImage:
         return self._buffer.image
 
-    def push_undo(self) -> None:
-        """Remember the current image. Call this right before changing it."""
-        self._undo.push_state(self._buffer.image)
+    def push_undo(self, join: int | None = None) -> None:
+        """Remember the current image. Call this right before changing it.
+
+        If the latest change has the revision `join`, the coming one becomes part of it.
+        """
+        if join is None or join != self.revision():
+            self._undo.push_state(self._buffer.image)
+
+    def revision(self) -> int:
+        return self._undo.revision()
 
     def apply_image(self, image: QImage) -> None:
         """Replace the image as one undoable step."""
@@ -204,15 +237,15 @@ class CanvasWidget(QGraphicsView):
     def resize_canvas(self, new_width: int, new_height: int) -> None:
         """Change the canvas size without scaling the picture."""
         self.push_undo()
-        self._buffer.resize(new_width, new_height, Qt.GlobalColor.white)
+        self._buffer.set_bounds(QRect(0, 0, new_width, new_height), self._color2)
         self._image_replaced()
 
-    def crop_image(self, rect: QRect) -> None:
+    def crop_image(self, rect: QRect, join: int | None = None) -> None:
         rect = rect.intersected(self._buffer.rect())
         if rect.isEmpty():
             return
-        self.push_undo()
-        self._buffer.crop(rect)
+        self.push_undo(join)
+        self._buffer.set_bounds(rect, self._color2)
         self._image_replaced()
 
     def _do_resize_to(self, new_rect: QRect) -> None:
@@ -225,10 +258,7 @@ class CanvasWidget(QGraphicsView):
         view = self.mapToScene(self.viewport().rect()).boundingRect().translated(-origin)
 
         self.push_undo()
-        union = old_rect.united(new_rect)
-        self._buffer.expand_to_rect(union, QColor(Qt.GlobalColor.white))
-        # After expanding, image coordinates start at union.topLeft()
-        self._buffer.crop(new_rect.translated(-union.topLeft()))
+        self._buffer.set_bounds(new_rect, self._color2)
         self._image_replaced()
 
         if not self._fit_to_window:
@@ -244,13 +274,22 @@ class CanvasWidget(QGraphicsView):
         self._file_path = None
         self._image_replaced()
 
-    def load_image(self, image: QImage, file_path: str | None = None) -> None:
+    def load_image(self, image: QImage, file_path: str | None = None, saved: bool = True) -> None:
         self.commit_pending()
         self._buffer.image = image
         self._undo.clear()
+        if not saved:
+            self._undo.mark_unsaved()
         self._file_path = file_path
         self._image_replaced()
         self.set_zoom(100)
+        if image.width() > self.viewport().width() or image.height() > self.viewport().height():
+            self.fit_to_window()
+
+    def set_file_path(self, path: str) -> None:
+        """Where the picture will be saved, although it is not there yet."""
+        self._file_path = path
+        self.image_changed.emit()
 
     def is_dirty(self) -> bool:
         return self._undo.is_dirty()
@@ -266,6 +305,13 @@ class CanvasWidget(QGraphicsView):
         self._file_path = path
         self._undo.mark_saved()
         self.image_changed.emit()
+
+    def can_undo(self) -> bool:
+        tool = self._active_tool
+        return self._undo.can_undo() or bool(tool and (tool.has_overlay() or tool.has_pending()))
+
+    def can_redo(self) -> bool:
+        return self._undo.can_redo() or bool(self._active_tool and self._active_tool.can_redo())
 
     def undo(self) -> None:
         # Something still floating is the most recent thing the user did, so undo that first.
@@ -339,6 +385,14 @@ class CanvasWidget(QGraphicsView):
         view = self.mapToScene(self.viewport().rect()).boundingRect().toRect()
         return view.intersected(self._buffer.rect())
 
+    def center_on(self, pos: QPointF) -> None:
+        """Bring an image position to the middle of the view, as far as it scrolls."""
+        self._scroll_by(self.mapFromScene(pos) - self.viewport().rect().center())
+
+    def set_grid_visible(self, visible: bool) -> None:
+        self._show_grid = visible
+        self.viewport().update()
+
     def zoom_level(self) -> float:
         return self._zoom_level
 
@@ -364,6 +418,8 @@ class CanvasWidget(QGraphicsView):
         anchor_scene = self.mapToScene(anchor)
 
         self._zoom_level = zoom_level
+        # Leaving out pixels makes text and thin lines in screenshots unreadable
+        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, zoom_level < 100)
         factor = zoom_level / 100.0
         self.setTransform(QTransform.fromScale(factor, factor))
         self._update_scene_rect()
@@ -475,6 +531,7 @@ class CanvasWidget(QGraphicsView):
     def viewportEvent(self, event: QEvent) -> bool:
         if event.type() == QEvent.Type.Leave:
             self._mouse_pos = None
+            self.mouse_moved.emit(None)
             self.viewport().update()
         return super().viewportEvent(event)
 
@@ -504,6 +561,9 @@ class CanvasWidget(QGraphicsView):
                     self.zoom_out()
                     self._wheel_delta += WHEEL_NOTCH
             event.accept()
+        elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier and event.angleDelta().y():
+            self._scroll_by(QPoint(-event.angleDelta().y() // 2, 0))
+            event.accept()
         else:
             super().wheelEvent(event)
 
@@ -513,7 +573,7 @@ class CanvasWidget(QGraphicsView):
         if self._resize_drag_handle is not None:
             return
 
-        if event.button() == Qt.MouseButton.MiddleButton:
+        if event.button() == Qt.MouseButton.MiddleButton or self._space_held:
             self._panning = True
             self._pan_start = event.position().toPoint()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -538,6 +598,7 @@ class CanvasWidget(QGraphicsView):
         viewport_pos = event.position().toPoint()
         scene_pos = self.map_to_image(event.position())
         self._mouse_pos = event.position()
+        self.mouse_moved.emit(event.position())
 
         if self._resize_drag_handle is not None:
             self._update_resize_drag(scene_pos)
@@ -582,7 +643,7 @@ class CanvasWidget(QGraphicsView):
                 self._do_resize_to(new_rect)
             return
 
-        if event.button() == Qt.MouseButton.MiddleButton:
+        if self._panning:
             self._panning = False
             self._reset_cursor()
             return
@@ -595,7 +656,7 @@ class CanvasWidget(QGraphicsView):
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         event.accept()
         on_handle = self._resize_handle_at(event)
-        if event.button() == Qt.MouseButton.MiddleButton or on_handle:
+        if event.button() == Qt.MouseButton.MiddleButton or on_handle or self._space_held:
             self.mousePressEvent(event)
         elif self._active_tool:
             self._active_tool.mouse_double_click_event(event)
@@ -630,9 +691,27 @@ class CanvasWidget(QGraphicsView):
             if event.isAccepted():
                 self.update_selection_overlay()
                 return
+        if event.key() == Qt.Key.Key_Space:
+            # Held down, it turns the mouse into a hand
+            if not event.isAutoRepeat():
+                self._space_held = True
+                self._reset_cursor()
+            event.accept()
+            return
         super().keyPressEvent(event)
 
+    def focusOutEvent(self, event) -> None:
+        self._release_space()
+        super().focusOutEvent(event)
+
+    def _release_space(self) -> None:
+        if self._space_held:
+            self._space_held = False
+            self._reset_cursor()
+
     def keyReleaseEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._release_space()
         if self._active_tool:
             self._active_tool.key_release_event(event)
         super().keyReleaseEvent(event)
@@ -641,11 +720,11 @@ class CanvasWidget(QGraphicsView):
         super().drawBackground(painter, rect)
         px = self.pixel_size()
         frame = QRectF(self._buffer.rect())
-        painter.fillRect(frame.adjusted(-px, -px, px, px), QColor(80, 80, 80))
-        painter.fillRect(frame, self.backgroundBrush())
+        painter.fillRect(frame.adjusted(-px, -px, px, px), theme().border)
+        painter.fillRect(frame, PAPER)
 
     def drawForeground(self, painter: QPainter, rect: QRectF) -> None:
-        if self._zoom_level >= PIXEL_GRID_ZOOM:
+        if self._show_grid and self._zoom_level >= PIXEL_GRID_ZOOM:
             self._draw_pixel_grid(painter, rect)
 
         if self._active_tool:
@@ -654,12 +733,12 @@ class CanvasWidget(QGraphicsView):
             painter.restore()
 
         if self._resize_preview_rect is not None:
-            painter.setPen(QPen(QColor(0, 120, 215), 0, Qt.PenStyle.DashLine))
+            painter.setPen(QPen(theme().accent, 0, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(QRectF(self._resize_preview_rect))
 
-        painter.setPen(QPen(QColor(0, 80, 160), 0))
-        painter.setBrush(QColor(0, 120, 215))
+        painter.setPen(QPen(theme().text, 0))
+        painter.setBrush(theme().accent)
         for _, handle_rect in self._canvas_handles():
             painter.drawRect(handle_rect)
 

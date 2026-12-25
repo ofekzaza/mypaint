@@ -18,7 +18,9 @@ from PySide6.QtGui import (
     QTextOption,
 )
 
-from .base_tool import ACCENT, HANDLE_CURSORS, BaseTool, handle_points
+from mypaint.services.theme_service import theme
+
+from .base_tool import HANDLE_CURSORS, BaseTool, handle_points
 
 CLICK_SIZE = 5  # a smaller drag counts as a click
 MIN_WIDTH = 30
@@ -177,6 +179,9 @@ class TextTool(BaseTool):
             self._all_selected = False
             self._text_changed()
         return self._editing
+
+    def can_redo(self) -> bool:
+        return bool(self._future)
 
     def _remember(self) -> None:
         self._history.append((self._text, list(self._styles), self._cursor_pos))
@@ -446,7 +451,7 @@ class TextTool(BaseTool):
             self._paint_frame(painter, self._rect)
             self._paint_handles(painter, handle_points(self._rect, px).values(), px)
             if self._all_selected:
-                highlight = QColor(ACCENT)
+                highlight = theme().accent
                 highlight.setAlpha(70)
                 painter.fillRect(self._rect, highlight)
             # Inverts what is below, so the caret shows on any background

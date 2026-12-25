@@ -4,28 +4,37 @@ from PySide6.QtGui import QColor, QCursor, QImage, QMouseEvent, QPainter
 from .base_tool import BaseTool
 
 
-def flood_fill(image: QImage, x: int, y: int, color: QColor) -> QImage | None:
+def _similar_pixels(image: QImage, target: int, tolerance: int) -> bytearray:
+    """One byte per pixel: 0 where every channel is within `tolerance` of `target`, else 1.
+
+    `image` has to be ARGB32. Works on whole channels at once, not pixel by pixel.
+    """
+    data = bytes(image.constBits())
+    different = 0
+    for channel in range(4):
+        wanted = (target >> (8 * channel)) & 255
+        table = bytes(0 if abs(value - wanted) <= tolerance else 1 for value in range(256))
+        different |= int.from_bytes(data[channel::4].translate(table), "little")
+    return bytearray(different.to_bytes(len(data) // 4, "little"))
+
+
+def flood_fill(image: QImage, x: int, y: int, color: QColor, tolerance: int = 0) -> QImage | None:
     """Return `image` with the area around (x, y) filled, or None if nothing would change.
 
-    Qt marks every pixel of the clicked colour in one go, giving one byte per pixel. The fill
-    then works on whole horizontal runs with bytes.find(), so it needs no per-pixel Python.
+    `tolerance` is how far each channel (0-255) may be from the clicked colour. The fill works
+    on whole horizontal runs with bytes.find(), so it needs no per-pixel Python.
     """
     if not image.valid(x, y):
         return None
     source = image.convertToFormat(QImage.Format.Format_ARGB32)
     target = source.pixel(x, y)
-    if target == color.rgba():
+    if target == color.rgba() and not tolerance:
         return None
 
     w, h = source.width(), source.height()
-    mask = source.createMaskFromColor(target, Qt.MaskMode.MaskInColor).convertToFormat(
-        QImage.Format.Format_Grayscale8
-    )
-    stride = mask.bytesPerLine()
-    # Non-zero bytes are pixels still to be filled.
-    todo = bytearray(mask.constBits())
-    wanted = todo[y * stride + x]
-    other = 255 - wanted
+    # Zero bytes are pixels still to be filled.
+    todo = _similar_pixels(source, target, tolerance)
+    stride, wanted, other = w, 0, 1
 
     result = image.copy()
     painter = QPainter(result)
@@ -56,10 +65,17 @@ def flood_fill(image: QImage, x: int, y: int, color: QColor) -> QImage | None:
                 if pos < 0:
                     break
     painter.end()
-    return result
+    return None if result == image else result
 
 
 class FillTool(BaseTool):
+    def __init__(self, canvas_widget):
+        super().__init__(canvas_widget)
+        self._tolerance = 0
+
+    def set_tolerance(self, percent: int) -> None:
+        self._tolerance = round(percent * 2.55)
+
     def name(self) -> str:
         return "Fill"
 
@@ -75,6 +91,6 @@ class FillTool(BaseTool):
         else:
             return
         pos = self._current_pos
-        result = flood_fill(self.canvas.image(), pos.x(), pos.y(), color)
+        result = flood_fill(self.canvas.image(), pos.x(), pos.y(), color, self._tolerance)
         if result is not None:
             self.canvas.apply_image(result)

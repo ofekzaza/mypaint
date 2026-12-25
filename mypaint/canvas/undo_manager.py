@@ -27,6 +27,10 @@ class UndoManager:
         self._revision = self._last_revision
         self._trim()
 
+    def revision(self) -> int:
+        """Changes with every edit, and comes back with undo and redo."""
+        return self._revision
+
     def _trim(self) -> None:
         total = sum(image.sizeInBytes() for image, _ in self._undo_stack)
         while total > self._max_bytes and len(self._undo_stack) > MIN_STATES:
@@ -62,6 +66,10 @@ class UndoManager:
 
     def mark_saved(self) -> None:
         self._saved_revision = self._revision
+
+    def mark_unsaved(self) -> None:
+        """No version of this picture is on disk."""
+        self._saved_revision = -1
 
     def is_dirty(self) -> bool:
         return self._revision != self._saved_revision

@@ -1,15 +1,20 @@
 pkgbase = mypaint
-	pkgdesc = Minimal MS Paint clone for Linux
-	pkgver = 0.1.0
+	pkgdesc = MS Paint clone for Omarchy Linux / Hyprland
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/ofekzaza/mypaint
 	arch = any
 	license = MIT
-	makedepends = uv
+	makedepends = python-build
+	makedepends = python-hatchling
 	makedepends = python-installer
+	depends = pyside6
 	depends = python
-	depends = python-pyside6
-	source = mypaint-0.1.0.tar.gz::https://github.com/ofekzaza/mypaint/archive/v0.1.0.tar.gz
+	depends = qt6-svg
+	depends = qt6-wayland
+	optdepends = wl-clipboard: keep a copied picture after the window is closed
+	optdepends = xdg-desktop-portal: file dialogs of the desktop
+	source = mypaint-0.2.0.tar.gz::https://github.com/ofekzaza/mypaint/archive/v0.2.0.tar.gz
 	sha256sums = SKIP
 
 pkgname = mypaint

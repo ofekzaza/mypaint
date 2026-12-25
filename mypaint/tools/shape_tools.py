@@ -13,7 +13,10 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 
-from .base_tool import ACCENT, HANDLE_CURSORS, BaseTool, drag_rect_handle, handle_points
+from mypaint.services.theme_service import theme
+
+from .base_tool import HANDLE_CURSORS, BaseTool, drag_rect_handle, handle_points, snap_to_45
+from .shape_paths import SHAPE_PATHS
 
 FILL_OUTLINE = "outline"
 FILL_FILL = "fill"
@@ -39,6 +42,7 @@ class StyledTool(BaseTool):
         self._size = 1
         self._fill_mode = FILL_OUTLINE
         self._stroke_style = STROKE_SOLID
+        self._smooth = True
         self._pressed_button = Qt.MouseButton.LeftButton
 
     def set_size(self, size: int) -> None:
@@ -51,6 +55,10 @@ class StyledTool(BaseTool):
 
     def set_stroke_style(self, style: Qt.PenStyle) -> None:
         self._stroke_style = style
+        self.canvas.update_selection_overlay()
+
+    def set_smooth(self, smooth: bool) -> None:
+        self._smooth = smooth
         self.canvas.update_selection_overlay()
 
     def _image_pos(self, event: QMouseEvent) -> QPointF:
@@ -71,12 +79,21 @@ class StyledTool(BaseTool):
             Qt.PenJoinStyle.RoundJoin,
         )
 
+    def _set_edges(self, painter: QPainter) -> None:
+        """Smooth or hard edges. Lines with an odd width run through the middle of pixels."""
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, self._smooth)
+        if self._smooth:
+            offset = (self._size % 2) / 2
+            painter.translate(offset, offset)
+
     def _apply_style(self, painter: QPainter) -> None:
+        if self._fill_mode != FILL_FILL:
+            self._set_edges(painter)
+        else:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, self._smooth)
         painter.setPen(Qt.PenStyle.NoPen if self._fill_mode == FILL_FILL else self._make_pen())
         painter.setBrush(
-            Qt.BrushStyle.NoBrush
-            if self._fill_mode == FILL_OUTLINE
-            else QBrush(self._colors()[1])
+            Qt.BrushStyle.NoBrush if self._fill_mode == FILL_OUTLINE else QBrush(self._colors()[1])
         )
 
     def _commit(self) -> None:
@@ -133,7 +150,8 @@ class ShapeTool(StyledTool):
 
     def selection_size(self) -> QSize:
         if self._drawing or self._floating:
-            return self._rect().size().toSize()
+            # Both the first and the last pixel are part of it
+            return self._rect().size().toSize() + QSize(1, 1)
         return QSize()
 
     # Overridden by LineTool, which has two end points rather than a box
@@ -261,7 +279,11 @@ class ShapeTool(StyledTool):
 
     def paint_overlay(self, painter: QPainter) -> None:
         self._apply_style(painter)
-        self._draw_shape(painter, self._rect())
+        rect = self._rect()
+        if self._fill_mode == FILL_FILL:
+            # Without an outline, reach to the far side of the last pixel
+            rect.adjust(0, 0, 1, 1)
+        self._draw_shape(painter, rect)
 
     def _draw_shape(self, painter: QPainter, rect: QRectF) -> None:
         raise NotImplementedError
@@ -277,14 +299,7 @@ class LineTool(ShapeTool):
         super().__init__(canvas_widget, "line")
 
     def _constrain(self, start: QPointF, pos: QPointF) -> QPointF:
-        """Snap to the nearest multiple of 45 degrees."""
-        dx = pos.x() - start.x()
-        dy = pos.y() - start.y()
-        if abs(dx) > 2 * abs(dy):
-            return QPointF(pos.x(), start.y())
-        if abs(dy) > 2 * abs(dx):
-            return QPointF(start.x(), pos.y())
-        return super()._constrain(start, pos)
+        return snap_to_45(start, pos)
 
     def _handles(self) -> dict[int, QPointF]:
         return {0: self._p1, 1: self._p2}
@@ -307,6 +322,7 @@ class LineTool(ShapeTool):
             self._p2 = self._drag_p2 + delta
 
     def paint_overlay(self, painter: QPainter) -> None:
+        self._set_edges(painter)
         painter.setPen(self._make_pen())
         painter.drawLine(self._p1, self._p2)
 
@@ -318,6 +334,11 @@ class LineTool(ShapeTool):
 class RectangleTool(ShapeTool):
     def __init__(self, canvas_widget):
         super().__init__(canvas_widget, "rectangle")
+
+    def _make_pen(self) -> QPen:
+        pen = super()._make_pen()
+        pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+        return pen
 
     def _draw_shape(self, painter: QPainter, rect: QRectF) -> None:
         painter.drawRect(rect)
@@ -340,63 +361,11 @@ class RoundedRectTool(ShapeTool):
         painter.drawRoundedRect(rect, radius, radius)
 
 
-class ArrowTool(ShapeTool):
-    """Block arrow filling the box, pointing along DIRECTION."""
-
-    DIRECTION = (1, 0)
+class GalleryTool(ShapeTool):
+    """Any of the shapes in shape_paths.py."""
 
     def _draw_shape(self, painter: QPainter, rect: QRectF) -> None:
-        dx, dy = self.DIRECTION
-        length, breadth = rect.width(), rect.height()
-        if dy:
-            length, breadth = breadth, length
-        head = length / 2 - min(breadth * 0.4, length)
-        outline = [
-            (-length / 2, -breadth * 0.15),
-            (head, -breadth * 0.15),
-            (head, -breadth / 2),
-            (length / 2, 0),
-            (head, breadth / 2),
-            (head, breadth * 0.15),
-            (-length / 2, breadth * 0.15),
-        ]
-        center = rect.center()
-        painter.drawPolygon(
-            QPolygonF(
-                [
-                    center + QPointF(along * dx - across * dy, along * dy + across * dx)
-                    for along, across in outline
-                ]
-            )
-        )
-
-
-class ArrowRightTool(ArrowTool):
-    DIRECTION = (1, 0)
-
-    def __init__(self, canvas_widget):
-        super().__init__(canvas_widget, "arrow_right")
-
-
-class ArrowLeftTool(ArrowTool):
-    DIRECTION = (-1, 0)
-
-    def __init__(self, canvas_widget):
-        super().__init__(canvas_widget, "arrow_left")
-
-
-class ArrowUpTool(ArrowTool):
-    DIRECTION = (0, -1)
-
-    def __init__(self, canvas_widget):
-        super().__init__(canvas_widget, "arrow_up")
-
-
-class ArrowDownTool(ArrowTool):
-    DIRECTION = (0, 1)
-
-    def __init__(self, canvas_widget):
-        super().__init__(canvas_widget, "arrow_down")
+        painter.drawPath(SHAPE_PATHS[self._shape_name](rect))
 
 
 class CurveTool(StyledTool):
@@ -515,6 +484,7 @@ class CurveTool(StyledTool):
             path.cubicTo(points[0], points[-1], self._end_point)
         else:
             path.lineTo(self._end_point)
+        self._set_edges(painter)
         painter.setPen(self._make_pen())
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
@@ -609,6 +579,7 @@ class PolygonTool(StyledTool):
             points.append(self._vertices[0])
         elif self._hover is not None:
             points.append(self._hover)
+        self._apply_style(painter)
         if self._fill_mode != FILL_OUTLINE:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(self._colors()[1])
@@ -619,12 +590,12 @@ class PolygonTool(StyledTool):
 
     def paint_decorations(self, painter: QPainter, px: float) -> None:
         corners = self._vertices + ([self._hover] if self._hover is not None else [])
-        painter.setPen(QPen(ACCENT, 0, Qt.PenStyle.DashLine))
+        painter.setPen(QPen(theme().accent, 0, Qt.PenStyle.DashLine))
         painter.drawPolyline(QPolygonF(corners))
         closing = self._near_start(self._hover)
         for i, vertex in enumerate(self._vertices):
             highlight = closing and i == 0
-            painter.setPen(QPen(QColor(0, 160, 0) if highlight else ACCENT, 0))
+            painter.setPen(QPen(QColor(0, 160, 0) if highlight else theme().accent, 0))
             painter.setBrush(QColor(0, 200, 0) if highlight else Qt.GlobalColor.white)
             radius = (5 if highlight else 3) * px
             painter.drawEllipse(vertex, radius, radius)

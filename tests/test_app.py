@@ -4,14 +4,18 @@ Run with:  uv run python -m unittest
 """
 
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 # Before Qt starts: no window, and never touch the user's own settings.
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 _config = tempfile.TemporaryDirectory()
 os.environ["XDG_CONFIG_HOME"] = _config.name
+os.environ["XDG_DATA_HOME"] = _config.name
 
 from PySide6.QtCore import (  # noqa: E402
     QEvent,
@@ -23,6 +27,7 @@ from PySide6.QtCore import (  # noqa: E402
     QSettings,
     Qt,
     QUrl,
+    qInstallMessageHandler,
 )
 from PySide6.QtGui import (  # noqa: E402
     QColor,
@@ -41,10 +46,20 @@ from mypaint.canvas.undo_manager import MIN_STATES, UndoManager  # noqa: E402
 from mypaint.dialogs.properties_dialog import PropertiesDialog  # noqa: E402
 from mypaint.dialogs.resize_dialog import ResizeDialog  # noqa: E402
 from mypaint.main_window import QWERTY_SCAN_CODES, MainWindow  # noqa: E402
+from mypaint.services import wallpaper_service  # noqa: E402
 from mypaint.services.clipboard_service import ClipboardService  # noqa: E402
+from mypaint.services.file_service import FileService  # noqa: E402
+from mypaint.services.theme_service import Theme, read_theme_colors  # noqa: E402
 from mypaint.tools.base_tool import handle_points  # noqa: E402
 from mypaint.tools.fill_tool import flood_fill  # noqa: E402
+from mypaint.widgets.icons import ICON_FOLDER  # noqa: E402
 from mypaint.widgets.size_selector import TOOL_SIZES  # noqa: E402
+from mypaint.widgets.tool_palette import (  # noqa: E402
+    GALLERY_NAMES,
+    TOOL_KEYS,
+    TOOL_LABELS,
+    TOOL_NAMES,
+)
 
 LEFT, RIGHT = Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton
 SHIFT = Qt.KeyboardModifier.ShiftModifier
@@ -53,7 +68,27 @@ NO_MOD = Qt.KeyboardModifier.NoModifier
 Key = Qt.Key
 WHITE, BLACK, RED, BLUE = "#ffffffff", "#ff000000", "#ffff0000", "#ff0000ff"
 
-app = QApplication.instance() or create_app()
+
+def _print_qt_message(kind, context, message):
+    # Said for every single window, since the tests run without a screen
+    if not message.startswith("This plugin does not support"):
+        print("Qt:", message, file=sys.stderr)
+
+
+qInstallMessageHandler(_print_qt_message)
+
+# Never the theme of whoever runs the tests
+_theme_folder = tempfile.TemporaryDirectory()
+app = create_app(Path(_theme_folder.name))
+
+
+def wait_for(condition, timeout):
+    """Let events happen until `condition()` holds. False if that takes too long."""
+    for _ in range(timeout // 10):
+        if condition():
+            return True
+        QTest.qWait(10)
+    return condition()
 
 
 class WindowTest(unittest.TestCase):
@@ -139,6 +174,9 @@ class WindowTest(unittest.TestCase):
         self.assertTrue(tool.is_editing())
         QTest.keyClicks(self.c, text)
         return tool
+
+    def toolbars(self):
+        return self.w._options_bar, self.w._tools_bar, self.w._colors_bar
 
     def image_size(self):
         return self.c.image().width(), self.c.image().height()
@@ -227,7 +265,8 @@ class AppTest(WindowTest):
                 self.tool(name)
                 self.w._size_selector.set_size(size)
                 self.click((40, 40))
-                self.assertEqual(self.px(40, 40), BLACK, f"{name} {size}")
+                # Two pixels wide, a smooth dot does not cover any pixel fully
+                self.assertLess(QColor(self.px(40, 40)).lightness(), 80, f"{name} {size}")
 
     def test_quick_second_click_is_not_lost(self):
         self.click((40, 40))
@@ -463,8 +502,9 @@ class AppTest(WindowTest):
         self.drag((100, 200), (200, 100))
         self.drag((200, 100), (300, 100))
         self.key(Key.Key_Return)
-        self.assertEqual(self.px(100, 200), BLACK)
-        self.assertEqual(self.px(300, 100), BLACK)
+        # Its smooth ends are not fully black
+        self.assertLess(QColor(self.px(100, 200)).lightness(), 80)
+        self.assertLess(QColor(self.px(300, 100)).lightness(), 80)
         self.assertEqual(self.px(100, 100), WHITE)
 
     def test_shift_square_survives_release(self):
@@ -884,8 +924,8 @@ class AppTest(WindowTest):
             self.tool(name)
             app.processEvents()
             app.processEvents()
-            heights.add(self.w._main_toolbar.height())
-        self.assertLessEqual(max(heights) - min(heights), 8)
+            heights.add(tuple(bar.height() for bar in self.toolbars()))
+        self.assertEqual(len(heights), 1)
 
     def test_thumbnail_and_rulers(self):
         self.w._thumbnail_action.setChecked(True)
@@ -1105,10 +1145,10 @@ class ReportedBugsTest(WindowTest):
         self.w.showNormal()
         app.processEvents()
         self.assertTrue(self.w.menuBar().isVisible())
-        self.assertTrue(self.w._main_toolbar.isVisible())
+        self.assertTrue(all(bar.isVisible() for bar in self.toolbars()))
 
     def test_full_screen_from_the_window_manager_keeps_the_tools(self):
-        bars = (self.w.menuBar(), self.w.statusBar(), self.w._main_toolbar)
+        bars = (self.w.menuBar(), self.w.statusBar(), *self.toolbars())
         self.w.showFullScreen()  # what Super+F amounts to
         app.processEvents()
         self.assertTrue(self.w.isFullScreen())
@@ -1156,9 +1196,7 @@ class ReportedBugsTest(WindowTest):
     def test_cancelling_the_save_prompt_keeps_text_editable(self):
         tool = self.text_box("hello")
         self.assertTrue(self.w.isWindowModified())
-        with mock.patch.object(
-            QMessageBox, "exec", return_value=QMessageBox.StandardButton.Cancel
-        ):
+        with mock.patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Cancel):
             self.w._file_new()
         self.assertTrue(tool.is_editing())
         self.assertEqual(tool.text(), "hello")
@@ -1203,6 +1241,483 @@ class ReportedBugsTest(WindowTest):
         self.key(Key.Key_Escape)
         self.release((200, 200))
         self.assertFalse(tool.has_selection())
+
+
+DARK_THEME = """
+mode = "dark"  # a comment
+accent = "#ff8800"
+background = '#101010'
+foreground = #eeeeee
+red = "#cc0000"
+"""
+LIGHT_THEME = 'background = "#fafafa"\nforeground = "#222222"\ncolor1 = "#aa0000"\n'
+
+
+class PackagingTest(unittest.TestCase):
+    def test_both_copies_of_the_icon_are_the_same(self):
+        root = Path(__file__).parent.parent
+        packaged = root / "mypaint" / "assets" / "mypaint.svg"
+        self.assertEqual((root / "mypaint.svg").read_bytes(), packaged.read_bytes())
+
+
+class ThemeTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        (self.folder / "theme").mkdir()
+        self.file = self.folder / "theme" / "colors.toml"
+
+    def test_reads_quoted_and_bare_colors(self):
+        self.file.write_text(DARK_THEME)
+        colors, light = read_theme_colors(self.file)
+        self.assertEqual(colors["accent"], QColor("#ff8800"))
+        self.assertEqual(colors["background"], QColor("#101010"))
+        self.assertEqual(colors["foreground"], QColor("#eeeeee"))
+        self.assertIs(light, False)
+
+    def test_light_theme_and_terminal_color_names(self):
+        self.file.write_text(LIGHT_THEME)
+        colors, light = read_theme_colors(self.file)
+        self.assertIs(light, True)
+        self.assertEqual(colors["red"], QColor("#aa0000"))
+
+    def test_missing_and_broken_files_fall_back(self):
+        self.assertEqual(read_theme_colors(self.file), ({}, None))
+        self.file.write_bytes(b"\xff\xfe broken")
+        self.assertEqual(read_theme_colors(self.file), ({}, None))
+        theme = Theme(self.folder, follow_hyprland=False)
+        self.assertFalse(theme.from_omarchy())
+        self.assertEqual(theme.swatches(), [])
+        self.assertTrue(theme.accent.isValid())
+
+    def test_text_can_be_read(self):
+        for text in (DARK_THEME, LIGHT_THEME):
+            self.file.write_text(text)
+            theme = Theme(self.folder, follow_hyprland=False)
+            for back, front in (
+                (theme.window, theme.text),
+                (theme.window, theme.muted),
+                (theme.accent, theme.on_accent),
+            ):
+                self.assertGreater(abs(back.lightness() - front.lightness()), 60)
+            self.assertNotEqual(theme.workspace, theme.window)
+
+    def test_switching_the_theme_is_followed(self):
+        self.file.write_text(DARK_THEME)
+        theme = Theme(self.folder, follow_hyprland=False)
+        for text, light in ((LIGHT_THEME, True), (DARK_THEME, False)):
+            # Omarchy replaces the whole folder
+            new = self.folder / "next"
+            new.mkdir()
+            (new / "colors.toml").write_text(text)
+            self.file.unlink()
+            self.file.parent.rmdir()
+            new.rename(self.file.parent)
+            self.assertTrue(wait_for(lambda want=light: theme.is_light() == want, 3000))
+
+    def test_style_sheet_is_complete(self):
+        self.file.write_text(DARK_THEME)
+        sheet = Theme(self.folder, follow_hyprland=False)._style_sheet()
+        self.assertNotIn("@", sheet)
+        self.assertIn("#ff8800", sheet)
+
+
+class NewFeaturesTest(WindowTest):
+    # Layout
+
+    def test_every_tool_has_a_label_an_icon_and_a_tool(self):
+        for name in TOOL_NAMES + GALLERY_NAMES:
+            self.assertIn(name, TOOL_LABELS)
+            self.assertIn(name, self.c._tools)
+            self.assertFalse(self.w._tool_palette._buttons[name].icon().isNull())
+        for name in TOOL_NAMES:
+            self.assertTrue((ICON_FOLDER / f"{name}.svg").exists(), name)
+        self.assertEqual(len(set(TOOL_KEYS.values())), len(TOOL_KEYS))
+
+    def test_narrow_window(self):
+        self.w.resize(420, 400)
+        app.processEvents()
+        self.assertLessEqual(self.w.width(), 640)
+        for name in ("text", "brush", "rectangle"):
+            self.tool(name)
+            app.processEvents()
+            self.assertLessEqual(self.w.width(), 640)
+
+    def test_picking_from_the_gallery(self):
+        palette = self.w._tool_palette
+        palette._buttons["heart"].click()
+        self.assertEqual(palette.active_tool, "heart")
+        self.assertTrue(palette._gallery_button.isChecked())
+        palette._buttons["pencil"].click()
+        self.assertFalse(palette._gallery_button.isChecked())
+        self.assertFalse(palette._buttons["heart"].isChecked())
+
+    def test_actions_are_grey_when_they_would_do_nothing(self):
+        w = self.w
+        self.assertFalse(w._undo_action.isEnabled())
+        self.assertFalse(w._crop_action.isEnabled())
+        self.drag((50, 50), (90, 50))
+        self.assertTrue(w._undo_action.isEnabled())
+        self.key(Key.Key_Z, CTRL)
+        self.assertFalse(w._undo_action.isEnabled())
+        self.assertTrue(w._redo_action.isEnabled())
+        self.tool("rectangle")
+        self.drag((50, 50), (90, 90))
+        self.assertTrue(w._undo_action.isEnabled())
+        self.key(Key.Key_Escape)
+        self.assertFalse(w._undo_action.isEnabled())
+        self.w._edit_select_all()
+        self.assertTrue(w._crop_action.isEnabled())
+        self.assertTrue(w._cut_action.isEnabled())
+
+    def test_zoom_slider(self):
+        control = self.w._zoom_control
+        self.assertEqual(control.label.text(), "100%")
+        control.slider.setValue(control.slider.value() + 1)
+        self.assertEqual(self.c.zoom_level(), 200)
+        self.c.set_zoom(3200)
+        self.assertEqual(control.slider.value(), control.slider.maximum())
+        self.assertEqual(self.c.zoom_level(), 3200)
+
+    def test_shortcuts_window_lists_everything(self):
+        with mock.patch("mypaint.main_window.ShortcutsDialog.exec") as shown:
+            QTest.keyClick(self.c, Key.Key_F1)
+            QTest.keyClicks(self.c, "?")
+        self.assertEqual(shown.call_count, 2)
+
+    def test_space_pans_and_does_not_draw(self):
+        self.c.set_zoom(400)
+        before = self.c.visible_image_rect().center()
+        start = before.x(), before.y()
+        QTest.keyPress(self.c, Key.Key_Space)
+        self.press(start)
+        self.move((start[0] + 30, start[1] + 20))
+        QTest.mouseRelease(self.c.viewport(), LEFT)
+        QTest.keyRelease(self.c, Key.Key_Space)
+        after = self.c.visible_image_rect().center()
+        self.assertLess(after.x(), before.x())
+        self.assertLess(after.y(), before.y())
+        self.assertFalse(self.c.is_dirty())
+        self.drag((after.x(), after.y()), (after.x() + 10, after.y()))
+        self.assertTrue(self.c.is_dirty())
+
+    # Drawing
+
+    def test_every_gallery_shape_fills_its_box(self):
+        self.w._fill_mode_combo.setCurrentIndex(1)
+        self.c.color2 = QColor("red")
+        for name in GALLERY_NAMES:
+            with self.subTest(name):
+                self.c.new_image(200, 200)
+                self.block(0, 0, 200, 200, "white")
+                self.tool(name)
+                self.drag((50, 60), (149, 139))
+                self.assertIn("100\xd780", self.w._selection_label.text())
+                self.tool("pencil")
+                image = self.c.image()
+                white = image.pixel(0, 0)
+                hit = [(x, y) for x in range(200) for y in range(200) if image.pixel(x, y) != white]
+                xs, ys = [x for x, _ in hit], [y for _, y in hit]
+                for found, wanted in zip(
+                    (min(xs), max(xs), min(ys), max(ys)), (50, 149, 60, 139), strict=True
+                ):
+                    self.assertAlmostEqual(found, wanted, delta=2)
+
+    def test_smooth_edges_can_be_turned_off(self):
+        def shades():
+            self.c.new_image(200, 200)
+            self.drag((20, 20), (170, 120))
+            self.key(Key.Key_Return)
+            image = self.c.image()
+            return {image.pixel(x, y) for x in range(200) for y in range(200)}
+
+        for name in ("ellipse", "line", "brush", "star5"):
+            with self.subTest(name):
+                self.tool(name)
+                self.w._smooth_check.setChecked(True)
+                self.assertGreater(len(shades()), 2)
+                self.w._smooth_check.setChecked(False)
+                self.assertEqual(len(shades()), 2)
+
+    def test_straight_smooth_lines_stay_sharp(self):
+        for size in (1, 2, 3, 4):
+            self.c.new_image()
+            self.tool("rectangle")
+            self.w._size_selector.set_size(size)
+            self.drag((100, 100), (300, 200))
+            self.key(Key.Key_Return)
+            image = self.c.image()
+            self.assertEqual(
+                {image.pixel(x, 150) for x in range(50, 350)}, {0xFF000000, 0xFFFFFFFF}
+            )
+            dark = [x for x in range(50, 200) if image.pixel(x, 150) == 0xFF000000]
+            self.assertEqual(len(dark), size)
+
+    def test_brushes(self):
+        self.tool("brush")
+        self.w._size_selector.set_size(16)
+        for index in range(self.w._brush_combo.count()):
+            with self.subTest(self.w._brush_combo.itemText(index)):
+                self.c.new_image()
+                self.w._brush_combo.setCurrentIndex(index)
+                self.drag((100, 100), (150, 120), (200, 100), (250, 140))
+                before = self.c.image().copy()
+                hit = [
+                    y
+                    for y in range(80, 140)
+                    if self.c.image().pixelColor(150, y) != QColor("white")
+                ]
+                self.assertTrue(hit)
+                self.c.undo()
+                self.assertFalse(self.c.is_dirty())
+                self.c.redo()
+                self.assertEqual(self.c.image(), before)
+                self.c.new_image()
+                self.click((300, 300))
+                self.assertTrue(self.c.is_dirty())
+
+    def test_marker_does_not_darken_where_it_crosses_itself(self):
+        self.tool("brush")
+        self.w._brush_combo.setCurrentIndex(2)
+        self.w._size_selector.set_size(12)
+        self.drag(
+            (100, 200), (200, 200), (300, 200), (300, 100), (200, 100), (200, 200), (200, 300)
+        )
+        self.assertEqual(self.px(200, 201), self.px(130, 201))
+        self.assertNotIn(self.px(130, 201), (WHITE, BLACK))
+
+    def test_long_strokes_stay_complete(self):
+        self.tool("brush")
+        self.w._brush_combo.setCurrentIndex(0)
+        points = [(20 + i, 100 + (i % 20)) for i in range(0, 600, 3)]
+        self.drag(*points)
+        for x, y in points[2::15]:
+            around = [QColor(self.px(x, y + dy)).lightness() for dy in range(-6, 7)]
+            self.assertLess(min(around), 60, (x, y))
+
+    def test_shift_draws_straight_with_the_pencil_and_brush(self):
+        for name in ("pencil", "brush"):
+            self.c.new_image()
+            self.tool(name)
+            self.drag((100, 100), (150, 180), (300, 110), mod=SHIFT)
+            self.assertEqual(self.px(200, 100), BLACK)
+            self.assertEqual(self.px(150, 180), WHITE)
+
+    def test_eraser_moves_and_new_canvas_use_color_2(self):
+        self.c.color2 = QColor("yellow")
+        yellow = QColor("yellow").name(QColor.NameFormat.HexArgb)
+        self.tool("eraser")
+        self.click((50, 50))
+        self.assertEqual(self.px(50, 50), yellow)
+        self.tool("select_rect")
+        self.drag((200, 200), (249, 249))
+        self.drag((220, 220), (320, 320))
+        self.key(Key.Key_Return)
+        self.assertEqual(self.px(210, 210), yellow)
+        self.c.resize_canvas(900, 600)
+        self.assertEqual(self.px(850, 300), yellow)
+
+    def test_fill_tolerance(self):
+        self.block(0, 0, 400, 600, "#fafafa")
+        self.block(400, 0, 400, 600, "#808080")
+        self.c.color1 = QColor("red")
+        self.tool("fill")
+        self.w._tolerance_spin.setValue(0)
+        self.click((500, 300))
+        self.assertEqual(self.px(100, 100), "#fffafafa")
+        self.c.undo()
+        self.block(100, 100, 50, 50, "#f0f0f0")
+        self.w._tolerance_spin.setValue(10)
+        self.click((10, 10))
+        self.assertEqual(self.px(120, 120), RED)
+        self.assertEqual(self.px(500, 300), "#ff808080")
+
+    def test_invert_colors(self):
+        self.block(0, 0, 10, 10, "red")
+        self.w._image_invert()
+        self.assertEqual(self.px(5, 5), "#ff00ffff")
+        self.assertEqual(self.px(50, 50), BLACK)
+        self.c.undo()
+        self.assertEqual(self.px(5, 5), RED)
+
+    def test_format_keys_only_while_the_text_tool_is_used(self):
+        self.key(Key.Key_B, CTRL)
+        self.assertFalse(self.w._text_bold_btn.isChecked())
+        self.text_box("a")
+        self.key(Key.Key_B, CTRL)
+        self.assertTrue(self.w._text_bold_btn.isChecked())
+        self.assertEqual(self.w._text_tool.text(), "a")
+
+    # Undo
+
+    def big_paste(self):
+        self.block(10, 10, 5, 5, "red")
+        image = QImage(1000, 700, QImage.Format.Format_ARGB32)
+        image.fill(QColor("blue"))
+        self.w._paste(image)
+        self.assertEqual(self.image_size(), (1000, 700))
+
+    def test_paste_that_grows_the_canvas_is_one_step(self):
+        self.big_paste()
+        self.key(Key.Key_Return)
+        self.assertEqual(self.px(12, 12), BLUE)
+        self.c.undo()
+        self.assertEqual(self.image_size(), (800, 600))
+        self.assertEqual(self.px(12, 12), RED)
+        self.assertFalse(self.c.is_dirty())
+        self.c.redo()
+        self.assertEqual(self.image_size(), (1000, 700))
+        self.assertEqual(self.px(12, 12), BLUE)
+
+    def test_dropping_such_a_paste_takes_the_room_back(self):
+        for drop in (self.c.undo, lambda: self.key(Key.Key_Escape), self.w._edit_delete):
+            self.big_paste()
+            drop()
+            self.assertEqual(self.image_size(), (800, 600))
+            self.assertFalse(self.w._select_rect_tool.has_selection())
+            self.assertFalse(self.c.is_dirty())
+
+    def test_drawing_after_such_a_paste_is_its_own_step(self):
+        self.big_paste()
+        self.tool("pencil")
+        self.drag((500, 500), (600, 500))
+        self.c.undo()
+        self.assertEqual(self.px(550, 500), BLUE)
+        self.c.undo()
+        self.assertEqual(self.image_size(), (800, 600))
+
+    def test_cropping_a_moved_selection_is_one_step(self):
+        self.block(100, 100, 50, 50, "red")
+        self.tool("select_rect")
+        self.drag((100, 100), (149, 149))
+        self.drag((120, 120), (220, 220))
+        self.w._image_crop()
+        self.assertEqual(self.image_size(), (50, 50))
+        self.assertEqual(self.px(25, 25), RED)
+        self.c.undo()
+        self.assertEqual(self.image_size(), (800, 600))
+        self.assertEqual(self.px(120, 120), RED)
+        self.assertFalse(self.c.is_dirty())
+
+    # Files
+
+    def test_failed_save_keeps_the_old_file(self):
+        path = self.path("a.png")
+        self.w._save_to(path)
+        old = Path(path).read_bytes()
+        with mock.patch("mypaint.services.file_service.QImageWriter.write", return_value=False):
+            self.assertTrue(FileService.write_image(self.c.image(), path))
+        self.assertEqual(Path(path).read_bytes(), old)
+        self.assertEqual(os.listdir(self.dir.name), ["a.png"])
+
+    def test_webp_keeps_every_pixel(self):
+        self.drag((10, 10), (300, 200))
+        path = self.path("a.webp")
+        self.assertTrue(self.w._save_to(path))
+        self.w.open_path(path)
+        self.assertEqual(self.px(10, 10), BLACK)
+        self.assertEqual(self.image_size(), (800, 600))
+
+    def test_opening_a_name_that_does_not_exist_yet(self):
+        path = self.path("new.png")
+        self.w.open_or_create(path)
+        self.assertEqual(self.c.file_path(), path)
+        self.assertFalse(self.c.is_dirty())
+        self.assertTrue(self.w._file_save())
+        self.assertTrue(os.path.exists(path))
+
+    def test_picture_from_a_pipe_counts_as_unsaved(self):
+        self.block(0, 0, 10, 10, "red")
+        self.w._save_to(self.path("a.png"))
+        self.c.new_image()
+        self.w.open_data(Path(self.path("a.png")).read_bytes())
+        self.assertEqual(self.px(5, 5), RED)
+        self.assertTrue(self.c.is_dirty())
+        self.assertIsNone(self.c.file_path())
+        with mock.patch.object(QMessageBox, "warning") as warning:
+            self.w.open_data(b"nonsense")
+        warning.assert_called_once()
+
+    def test_large_pictures_open_as_a_whole(self):
+        image = QImage(3000, 2000, QImage.Format.Format_RGB32)
+        image.fill(QColor("red"))
+        self.c.load_image(image)
+        self.assertLess(self.c.zoom_level(), 100)
+        self.assertEqual(self.c.visible_image_rect().size(), image.size())
+
+    def test_command_line_without_a_display(self):
+        for option in ("--version", "--help"):
+            result = subprocess.run(
+                [sys.executable, "-m", "mypaint", option],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "QT_QPA_PLATFORM": "wayland", "WAYLAND_DISPLAY": "none"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("mypaint", result.stdout)
+
+    # Settings
+
+    def test_options_are_remembered(self):
+        self.tool("brush")
+        self.w._size_selector.set_size(24)
+        self.w._brush_combo.setCurrentIndex(1)
+        self.w._smooth_check.setChecked(False)
+        self.w._rulers_action.setChecked(True)
+        self.w._color_palette.set_custom_colors([QColor("#123456")])
+        self.assertTrue(self.w.close())
+        other = MainWindow()
+        self.addCleanup(other.deleteLater)
+        other._select_tool("brush")
+        self.assertEqual(other._size_selector.current_size(), 24)
+        self.assertEqual(other._brush_combo.currentIndex(), 1)
+        self.assertFalse(other._smooth_check.isChecked())
+        self.assertTrue(other._rulers_action.isChecked())
+        self.assertEqual(other._color_palette.custom_colors(), [QColor("#123456")])
+
+    def test_damaged_options_are_skipped(self):
+        for text in (
+            "nonsense",
+            "[1]",
+            '{"sizes": 3, "brush": 99, "tolerance": "x", "custom_colors": 5, "window": [],'
+            ' "font_size": null, "smooth": "no"}',
+        ):
+            QSettings().setValue("options", text)
+            window = MainWindow()
+            self.assertEqual(window._tool_sizes["pencil"], 1)
+            window.deleteLater()
+
+    def test_custom_colors(self):
+        palette = self.w._color_palette
+        with mock.patch(
+            "mypaint.widgets.color_palette.QColorDialog.getColor", return_value=QColor("#abcdef")
+        ):
+            palette.edit_color(2)
+            palette.edit_color(2)
+        self.assertEqual(self.c.color2, QColor("#abcdef"))
+        self.assertEqual(palette.custom_colors(), [QColor("#abcdef")])
+
+    # Desktop background
+
+    def test_desktop_background(self):
+        script = self.path("set-background")
+        done = []
+        self.w._wallpaper_service.finished.connect(done.append)
+        self.block(0, 0, 10, 10, "red")
+        for text, error in (('cp "$1" "$0.png"', ""), ("echo broken >&2; exit 1", "broken")):
+            Path(script).write_text(f"#!/bin/sh\n{text}\n")
+            os.chmod(script, 0o755)
+            done.clear()
+            with (
+                mock.patch.object(wallpaper_service, "COMMAND", script),
+                mock.patch.object(QMessageBox, "warning") as warning,
+            ):
+                self.w._set_wallpaper()
+                self.assertTrue(wait_for(lambda: bool(done), 5000))
+            self.assertEqual(done, [error])
+            self.assertEqual(warning.called, bool(error))
+        self.assertEqual(QImage(script + ".png").pixelColor(5, 5), QColor("red"))
 
 
 if __name__ == "__main__":

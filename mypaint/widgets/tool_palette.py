@@ -1,7 +1,11 @@
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QGridLayout, QToolButton
+from PySide6.QtCore import QPointF, QSize, Qt, Signal
+from PySide6.QtGui import QPainter, QPolygonF
+from PySide6.QtWidgets import QGridLayout, QMenu, QToolButton, QWidget, QWidgetAction
 
+from mypaint.services.theme_service import theme
+from mypaint.widgets.icons import set_icon
+
+# Two columns, in reading order. The last place is for the gallery.
 TOOL_NAMES = [
     "select_rect",
     "select_freeform",
@@ -14,17 +18,34 @@ TOOL_NAMES = [
     "text",
     "line",
     "curve",
-    "rectangle",
-    "ellipse",
-    "rounded_rect",
     "polygon",
+    "rectangle",
+    "rounded_rect",
+    "ellipse",
+]
+
+GALLERY_NAMES = [
+    "triangle",
+    "right_triangle",
+    "diamond",
+    "pentagon",
+    "hexagon",
     "arrow_right",
     "arrow_left",
     "arrow_up",
     "arrow_down",
+    "star4",
+    "star5",
+    "star6",
+    "callout",
+    "callout_oval",
+    "heart",
+    "lightning",
 ]
 
 TOOL_LABELS = {
+    "select_rect": "Select",
+    "select_freeform": "Free-form select",
     "pencil": "Pencil",
     "brush": "Brush",
     "eraser": "Eraser",
@@ -34,21 +55,32 @@ TOOL_LABELS = {
     "text": "Text",
     "line": "Line",
     "curve": "Curve",
-    "rectangle": "Rectangle",
-    "ellipse": "Ellipse",
-    "rounded_rect": "Rounded Rectangle",
     "polygon": "Polygon",
-    "arrow_right": "Arrow \u2192",
-    "arrow_left": "Arrow \u2190",
-    "arrow_up": "Arrow \u2191",
-    "arrow_down": "Arrow \u2193",
-    "select_rect": "Rectangular selection",
-    "select_freeform": "Free-form selection",
+    "rectangle": "Rectangle",
+    "rounded_rect": "Rounded rectangle",
+    "ellipse": "Ellipse",
+    "triangle": "Triangle",
+    "right_triangle": "Right triangle",
+    "diamond": "Diamond",
+    "pentagon": "Pentagon",
+    "hexagon": "Hexagon",
+    "arrow_right": "Right arrow",
+    "arrow_left": "Left arrow",
+    "arrow_up": "Up arrow",
+    "arrow_down": "Down arrow",
+    "star4": "Four-point star",
+    "star5": "Five-point star",
+    "star6": "Six-point star",
+    "callout": "Speech bubble",
+    "callout_oval": "Oval speech bubble",
+    "heart": "Heart",
+    "lightning": "Lightning",
 }
 
 # Single key shortcuts, handled by the main window
 TOOL_KEYS = {
     "select_rect": "S",
+    "select_freeform": "W",
     "pencil": "P",
     "brush": "B",
     "eraser": "E",
@@ -58,232 +90,133 @@ TOOL_KEYS = {
     "text": "T",
     "line": "L",
     "curve": "C",
+    "polygon": "G",
     "rectangle": "R",
+    "rounded_rect": "U",
     "ellipse": "O",
+    "arrow_right": "A",
 }
 
-TOOLS_PER_ROW = 7
+# Shown in the status bar while the tool is active
+_SHAPE_HINT = (
+    "Drag to draw, Shift keeps it even. Then move or resize it, and click elsewhere to place it."
+)
+TOOL_HINTS = {
+    "select_rect": "Drag around a part of the picture, then move, resize or copy it.",
+    "select_freeform": "Draw around a part of the picture, then move, resize or copy it.",
+    "pencil": "Drag to draw. Hold Shift for a straight line.",
+    "brush": "Drag to paint. The right button paints with color 2.",
+    "eraser": "Drag to erase to color 2.",
+    "fill": "Click an area to fill it. The right button fills with color 2.",
+    "picker": "Click a color in the picture to use it.",
+    "magnifier": "Click to zoom in, right-click to zoom out.",
+    "text": "Click or drag a box, then type. Click elsewhere to place it.",
+    "line": "Drag a line. Shift snaps it to 45\xb0.",
+    "curve": "Drag a line, then click twice to bend it. Enter finishes it early.",
+    "polygon": "Click the corners. Double-click or Enter closes the shape.",
+}
+
+BUTTON_SIZE = 34
+COLUMNS = 2
+GALLERY_COLUMNS = 4
 
 
-def _render_tool_icon(tool_name: str, ink: QColor, size: int = 24) -> QIcon:
-    pixmap = QPixmap(size, size)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    pen = QPen(ink, 1.5)
-    painter.setPen(pen)
-    brush = ink
-
-    cx, cy = size // 2, size // 2
-    s4, s8, s3 = size // 4, size // 8, size // 3
-
-    if tool_name == "pencil":
-        body = QPainterPath()
-        body.moveTo(cx - s4, cy + s4)
-        body.lineTo(cx - s4 + 4, cy + s4 + 3)
-        body.lineTo(cx + s4 + 1, cy - s4 + 2)
-        body.lineTo(cx + s4 - 1, cy - s4)
-        body.closeSubpath()
-        painter.setBrush(QColor(220, 180, 60))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawPath(body)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        body2 = QPainterPath()
-        body2.moveTo(cx - s4, cy + s4)
-        body2.lineTo(cx - s4 + 4, cy + s4 + 3)
-        body2.lineTo(cx + s4 + 1, cy - s4 + 2)
-        body2.lineTo(cx + s4 - 1, cy - s4)
-        body2.closeSubpath()
-        painter.drawPath(body2)
-        tip = QPainterPath()
-        tip.moveTo(cx + s4, cy - s4)
-        tip.lineTo(cx + s4 + 4, cy - s4 + 2)
-        tip.lineTo(cx + s4 + 1, cy - s4 + 4)
-        tip.closeSubpath()
-        painter.setBrush(ink)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawPath(tip)
-    elif tool_name == "brush":
-        painter.setBrush(brush)
-        painter.drawEllipse(cx - s4, cy - s4, size // 2, size // 2)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawLine(cx, cy + s4, cx, cy + s4 + s4)
-    elif tool_name == "eraser":
-        rect = QRect(cx - s4, cy - s4, size // 2, size // 2)
-        painter.fillRect(rect, QColor(200, 200, 255))
-        painter.drawRect(rect)
-    elif tool_name == "fill":
-        bucket = QPainterPath()
-        bucket.moveTo(cx - s4, cy - s4 + 2)
-        bucket.lineTo(cx - s4, cy + s4)
-        bucket.lineTo(cx + s4, cy + s4)
-        bucket.lineTo(cx + s4, cy - s4 + 2)
-        bucket.closeSubpath()
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(bucket)
-        painter.drawLine(cx - s4, cy - s4 + 2, cx + s4, cy - s4 + 2)
-        painter.drawLine(cx - s4, cy - s4 + 2, cx - s4 - 3, cy - s4)
-        painter.drawLine(cx + s4, cy - s4 + 2, cx + s4 + 3, cy - s4)
-        painter.setBrush(ink)
-        painter.setPen(Qt.PenStyle.NoPen)
-        for dx in (-2, 0, 2):
-            painter.drawRect(cx + dx, cy + s4 - 1, 1, 3)
-    elif tool_name == "picker":
-        painter.drawLine(cx - s4, cy + s4, cx + s4, cy - s4)
-        painter.drawRect(cx + s4 - 2, cy - s4 - 2, 4, 4)
-    elif tool_name == "magnifier":
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawEllipse(cx - s3, cy - s3, s3 * 2, s3 * 2)
-        painter.drawLine(cx, cy, cx + s4, cy + s4)
-    elif tool_name == "text":
-        painter.drawText(
-            QRect(cx - s4, cy - s4, size // 2, size // 2),
-            Qt.AlignmentFlag.AlignCenter,
-            "A",
-        )
-    elif tool_name == "line":
-        painter.drawLine(cx - s4, cy + s4, cx + s4, cy - s4)
-    elif tool_name == "curve":
-        path = QPainterPath()
-        path.moveTo(cx - s4, cy + s4)
-        path.cubicTo(cx - s8, cy - s4, cx + s8, cy + s4, cx + s4, cy - s4)
-        painter.drawPath(path)
-    elif tool_name == "rectangle":
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(QRect(cx - s4, cy - s4, size // 2, size // 2))
-    elif tool_name == "ellipse":
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawEllipse(cx - s4, cy - s4, size // 2, size // 2)
-    elif tool_name == "rounded_rect":
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(QRect(cx - s4, cy - s4, size // 2, size // 2), 4, 4)
-    elif tool_name == "polygon":
-        pts = [QPoint(cx - s4, cy + s4), QPoint(cx, cy - s4), QPoint(cx + s4, cy + s4)]
-        painter.drawPolygon(pts)
-    elif tool_name == "arrow_right":
-        path = QPainterPath()
-        path.moveTo(cx - s4, cy - 2)
-        path.lineTo(cx, cy - 2)
-        path.lineTo(cx, cy - s4)
-        path.lineTo(cx + s4, cy)
-        path.lineTo(cx, cy + s4)
-        path.lineTo(cx, cy + 2)
-        path.lineTo(cx - s4, cy + 2)
-        path.closeSubpath()
-        painter.setBrush(ink)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawPath(path)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-    elif tool_name == "arrow_left":
-        path = QPainterPath()
-        path.moveTo(cx + s4, cy - 2)
-        path.lineTo(cx - 0, cy - 2)
-        path.lineTo(cx - 0, cy - s4)
-        path.lineTo(cx - s4, cy)
-        path.lineTo(cx - 0, cy + s4)
-        path.lineTo(cx - 0, cy + 2)
-        path.lineTo(cx + s4, cy + 2)
-        path.closeSubpath()
-        painter.setBrush(ink)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawPath(path)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-    elif tool_name == "arrow_up":
-        path = QPainterPath()
-        path.moveTo(cx - 2, cy + s4)
-        path.lineTo(cx - 2, cy)
-        path.lineTo(cx - s4, cy)
-        path.lineTo(cx, cy - s4)
-        path.lineTo(cx + s4, cy)
-        path.lineTo(cx + 2, cy)
-        path.lineTo(cx + 2, cy + s4)
-        path.closeSubpath()
-        painter.setBrush(ink)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawPath(path)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-    elif tool_name == "arrow_down":
-        path = QPainterPath()
-        path.moveTo(cx - 2, cy - s4)
-        path.lineTo(cx - 2, cy + 0)
-        path.lineTo(cx - s4, cy + 0)
-        path.lineTo(cx, cy + s4)
-        path.lineTo(cx + s4, cy + 0)
-        path.lineTo(cx + 2, cy + 0)
-        path.lineTo(cx + 2, cy - s4)
-        path.closeSubpath()
-        painter.setBrush(ink)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawPath(path)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-    elif tool_name == "select_rect":
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(ink, 1, Qt.PenStyle.DashLine))
-        painter.drawRect(QRect(cx - s4, cy - s4, size // 2, size // 2))
-    elif tool_name == "select_freeform":
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(ink, 1, Qt.PenStyle.DashLine))
-        path = [
-            (cx - s4, cy - s8),
-            (cx - s8, cy - s4),
-            (cx + s8, cy - s4),
-            (cx + s4, cy),
-            (cx + s8, cy + s4),
-            (cx - s4, cy + s4),
-        ]
-        for i in range(len(path) - 1):
-            painter.drawLine(path[i][0], path[i][1], path[i + 1][0], path[i + 1][1])
-
-    painter.end()
-    return QIcon(pixmap)
+def tool_hint(tool_name: str) -> str:
+    return TOOL_HINTS.get(tool_name, _SHAPE_HINT)
 
 
 class ToolButton(QToolButton):
     def __init__(self, tool_name: str, parent=None):
         super().__init__(parent)
-        self._tool_name = tool_name
         self.setCheckable(True)
-        ink = self.palette().color(QPalette.ColorRole.ButtonText)
-        self.setIcon(_render_tool_icon(tool_name, ink))
-        tooltip = TOOL_LABELS.get(tool_name, tool_name)
-        if tool_name in TOOL_KEYS:
-            tooltip += f" ({TOOL_KEYS[tool_name]})"
-        self.setToolTip(tooltip)
-        self.setFixedSize(32, 32)
+        self.setFixedSize(BUTTON_SIZE, BUTTON_SIZE)
         self.setIconSize(QSize(20, 20))
+        self.show_tool(tool_name)
+
+    def show_tool(self, tool_name: str) -> None:
+        set_icon(self, tool_name)
+        label = TOOL_LABELS[tool_name]
+        self.setAccessibleName(label)
+        if tool_name in TOOL_KEYS:
+            label += f" ({TOOL_KEYS[tool_name]})"
+        self.setToolTip(label)
 
 
-class ToolPalette(QFrame):
+class GalleryButton(ToolButton):
+    """The last used shape of the gallery, with a corner mark that says there are more."""
+
+    def show_tool(self, tool_name: str) -> None:
+        super().show_tool(tool_name)
+        self.setToolTip("More shapes")
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(theme().on_accent if self.isChecked() else theme().text)
+        x, y = self.width() - 4, self.height() - 4
+        painter.drawPolygon(QPolygonF([QPointF(x, y), QPointF(x - 5, y), QPointF(x, y - 5)]))
+
+
+class ToolPalette(QWidget):
     tool_selected = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._buttons: dict[str, ToolButton] = {}
         self._active_tool = "pencil"
-        self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setup_ui()
 
-    def setup_ui(self) -> None:
         layout = QGridLayout(self)
-        layout.setContentsMargins(2, 2, 2, 2)
-        layout.setSpacing(1)
-
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
         for i, tool_name in enumerate(TOOL_NAMES):
-            row = i // TOOLS_PER_ROW
-            col = i % TOOLS_PER_ROW
-            btn = ToolButton(tool_name)
-            btn.clicked.connect(lambda checked, n=tool_name: self._select_tool(n))
-            self._buttons[tool_name] = btn
-            layout.addWidget(btn, row, col)
+            button = ToolButton(tool_name)
+            button.clicked.connect(lambda checked, n=tool_name: self._select_tool(n))
+            self._buttons[tool_name] = button
+            layout.addWidget(button, i // COLUMNS, i % COLUMNS)
 
-        self._buttons[self._active_tool].setChecked(True)
+        self._gallery_button = GalleryButton(GALLERY_NAMES[0])
+        self._gallery_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._gallery_button.setMenu(self._make_gallery())
+        layout.addWidget(
+            self._gallery_button, len(TOOL_NAMES) // COLUMNS, len(TOOL_NAMES) % COLUMNS
+        )
+
+        self._show_active()
+
+    def _make_gallery(self) -> QMenu:
+        menu = QMenu(self)
+        page = QWidget()
+        grid = QGridLayout(page)
+        grid.setContentsMargins(4, 4, 4, 4)
+        grid.setSpacing(2)
+        for i, tool_name in enumerate(GALLERY_NAMES):
+            button = ToolButton(tool_name)
+            button.clicked.connect(lambda checked, n=tool_name: self._pick_from_gallery(n))
+            self._buttons[tool_name] = button
+            grid.addWidget(button, i // GALLERY_COLUMNS, i % GALLERY_COLUMNS)
+        action = QWidgetAction(menu)
+        action.setDefaultWidget(page)
+        menu.addAction(action)
+        # Clicking the button checks it, whether or not a shape is picked
+        menu.aboutToHide.connect(self._show_active)
+        return menu
+
+    def _pick_from_gallery(self, tool_name: str) -> None:
+        self._gallery_button.menu().hide()
+        self._select_tool(tool_name)
+
+    def _show_active(self) -> None:
+        for name, button in self._buttons.items():
+            button.setChecked(name == self._active_tool)
+        self._gallery_button.setChecked(self._active_tool in GALLERY_NAMES)
 
     def _select_tool(self, tool_name: str) -> None:
-        if self._active_tool in self._buttons:
-            self._buttons[self._active_tool].setChecked(False)
         self._active_tool = tool_name
-        self._buttons[tool_name].setChecked(True)
+        if tool_name in GALLERY_NAMES:
+            self._gallery_button.show_tool(tool_name)
+        self._show_active()
         self.tool_selected.emit(tool_name)
 
     @property

@@ -1,10 +1,13 @@
 [Desktop Entry]
+Type=Application
 Name=mypaint
-Comment=MS Paint clone for Linux
+GenericName=Image Editor
+Comment=Draw and edit pictures and screenshots
 Exec=mypaint %f
-MimeType=image/png;image/jpeg;image/bmp;image/gif;image/webp;image/svg+xml;
 Icon=mypaint
 Terminal=false
-Type=Application
-Categories=Graphics;2DGraphics;
-StartupNotify=false
+Categories=Graphics;2DGraphics;RasterGraphics;Qt;
+Keywords=paint;draw;sketch;picture;image;screenshot;annotate;crop;
+MimeType=image/png;image/jpeg;image/bmp;image/gif;image/webp;image/svg+xml;
+StartupNotify=true
+StartupWMClass=mypaint

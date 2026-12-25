@@ -1,8 +1,10 @@
 import math
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import QWidget
+
+from mypaint.services.theme_service import theme
 
 RULER_SIZE = 20
 MIN_LABEL_SPACING = 50  # screen pixels
@@ -16,6 +18,7 @@ class Ruler(QWidget):
         self._origin = 0.0
         self._scale = 1.0
         self._length = 0
+        self._marker: float | None = None
         if orientation == Qt.Orientation.Horizontal:
             self.setFixedHeight(RULER_SIZE)
         else:
@@ -28,13 +31,21 @@ class Ruler(QWidget):
         self._length = length
         self.update()
 
+    def set_marker(self, position: float | None) -> None:
+        """Mark where the mouse is, in screen pixels along the ruler."""
+        if position != self._marker:
+            self._marker = position
+            self.update()
+
     def sizeHint(self) -> QSize:
         return QSize(RULER_SIZE, RULER_SIZE)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(240, 240, 240))
-        painter.setFont(QFont("Sans", 7))
+        painter.fillRect(self.rect(), theme().window)
+        font = self.font()
+        font.setPixelSize(9)
+        painter.setFont(font)
 
         horizontal = self._orientation == Qt.Orientation.Horizontal
         extent = self.width() if horizontal else self.height()
@@ -45,7 +56,7 @@ class Ruler(QWidget):
 
         first = max(0, math.floor(-self._origin / self._scale / tick) * tick)
         last = min(self._length, math.ceil((extent - self._origin) / self._scale))
-        painter.setPen(QPen(QColor(80, 80, 80), 1))
+        painter.setPen(QPen(theme().muted, 1))
         for value in range(first, last + 1, tick):
             at = round(self._origin + value * self._scale)
             major = value % interval == 0
@@ -63,11 +74,19 @@ class Ruler(QWidget):
                     painter.drawText(0, 0, str(value))
                     painter.restore()
 
-        painter.setPen(QPen(QColor(128, 128, 128), 1))
+        painter.setPen(QPen(theme().border, 1))
         if horizontal:
             painter.drawLine(0, RULER_SIZE - 1, extent, RULER_SIZE - 1)
         else:
             painter.drawLine(RULER_SIZE - 1, 0, RULER_SIZE - 1, extent)
+
+        if self._marker is not None:
+            at = round(self._marker)
+            painter.setPen(QPen(theme().accent, 1))
+            if horizontal:
+                painter.drawLine(at, 0, at, RULER_SIZE)
+            else:
+                painter.drawLine(0, at, RULER_SIZE, at)
 
 
 class HRuler(Ruler):

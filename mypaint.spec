@@ -9,7 +9,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('mypaint/assets', 'mypaint/assets')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

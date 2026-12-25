@@ -23,6 +23,7 @@ pyinstaller \
     --noconsole \
     --name mypaint \
     --collect-submodules mypaint \
+    --add-data mypaint/assets:mypaint/assets \
     main.py
 
 echo ""

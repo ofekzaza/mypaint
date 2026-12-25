@@ -1,7 +1,7 @@
 import os
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QImage, QImageReader, QPainter
+from PySide6.QtCore import QIODevice, QSaveFile, QSize, Qt
+from PySide6.QtGui import QImage, QImageReader, QImageWriter, QPainter
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
@@ -12,6 +12,8 @@ SUPPORTED_OPEN_FORMATS = [
     "PNG (*.png)",
     "BMP (*.bmp)",
     "JPEG (*.jpg *.jpeg)",
+    "WebP (*.webp)",
+    "GIF (*.gif)",
     "SVG (*.svg)",
     "All Files (*)",
 ]
@@ -20,10 +22,12 @@ SUPPORTED_SAVE_FORMATS: dict[str, str] = {
     "PNG (*.png)": "png",
     "BMP (*.bmp)": "bmp",
     "JPEG (*.jpg *.jpeg)": "jpg",
+    "WebP (*.webp)": "webp",
 }
 
-SAVE_EXTENSIONS = ("png", "bmp", "jpg", "jpeg")
-JPEG_QUALITY = 95
+SAVE_EXTENSIONS = ("png", "bmp", "jpg", "jpeg", "webp")
+TRANSPARENT_EXTENSIONS = ("png", "webp")
+QUALITY = {"jpg": 95, "jpeg": 95, "webp": 100}  # 100 makes WebP lossless
 
 
 def _extension(path: str) -> str:
@@ -116,13 +120,31 @@ class FileService:
     @staticmethod
     def save_image(image: QImage, file_path: str, parent=None) -> bool:
         """Write an image, telling the user if that fails."""
+        error = FileService.write_image(image, file_path)
+        if error:
+            QMessageBox.warning(parent, "Error", f"Could not save image: {file_path}\n{error}")
+        return not error
+
+    @staticmethod
+    def write_image(image: QImage, file_path: str) -> str:
+        """Write an image and return what went wrong, or an empty string.
+
+        A file that is already there is only replaced once the new one is complete, so running
+        out of space or power does not cost the old picture.
+        """
         extension = _extension(file_path)
-        quality = -1
-        if extension != "png":
+        if extension not in TRANSPARENT_EXTENSIONS:
             image = flattened(image)
-        if extension in ("jpg", "jpeg"):
-            quality = JPEG_QUALITY
-        if not image.save(file_path, extension.upper(), quality):
-            QMessageBox.warning(parent, "Error", f"Could not save image: {file_path}")
-            return False
-        return True
+        file = QSaveFile(file_path)
+        file.setDirectWriteFallback(False)
+        if not file.open(QIODevice.OpenModeFlag.WriteOnly):
+            return file.errorString()
+        writer = QImageWriter(file, extension.encode())
+        if extension in QUALITY:
+            writer.setQuality(QUALITY[extension])
+        if not writer.write(image):
+            error = writer.errorString()
+            file.cancelWriting()
+            file.commit()
+            return error
+        return "" if file.commit() else file.errorString()

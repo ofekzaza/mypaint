@@ -14,7 +14,9 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 
-from .base_tool import ACCENT, HANDLE_CURSORS, BaseTool, drag_rect_handle, handle_points
+from mypaint.services.theme_service import theme
+
+from .base_tool import HANDLE_CURSORS, BaseTool, drag_rect_handle, handle_points
 
 ARROW_KEYS = {
     Qt.Key.Key_Left: QPoint(-1, 0),
@@ -57,10 +59,13 @@ class SelectionTool(BaseTool):
         self._source: QImage | None = None
         self._content: QImage | None = None
         self._rendered: QImage | None = None
+        self._rendered_without = QColor()  # the color made see-through in _rendered
         # Area of the image the selection was taken from. None for pasted content.
         self._origin_path: QPainterPath | None = None
         self._origin_rect = QRect()
         self._transformed = False
+        # Set while the last change to the image was made just to fit this selection
+        self._joined_revision: int | None = None
 
         self._moving = False
         self._resize_handle = -1
@@ -95,6 +100,7 @@ class SelectionTool(BaseTool):
         self._selection_rect = QRect()
         self._source = self._content = self._rendered = None
         self._origin_path = None
+        self._joined_revision = None
         self._transformed = False
         self._moving = False
         self._resize_handle = -1
@@ -133,25 +139,26 @@ class SelectionTool(BaseTool):
             or self._selection_rect != self._origin_rect
         )
 
-    def _clear_origin(self, painter: QPainter, color: QColor) -> None:
+    def _clear_origin(self, painter: QPainter) -> None:
         if self._origin_path is None:
             return
         painter.save()
         painter.setClipPath(self._origin_path)
-        painter.fillRect(self._origin_rect, color)
+        painter.fillRect(self._origin_rect, self.canvas.color2)
         painter.restore()
 
     def _rendered_content(self) -> QImage:
-        """The floating pixels, with white made see-through for transparent selections."""
+        """The floating pixels, with color 2 made see-through for transparent selections."""
         if not self._transparent_select:
             return self._content
-        if self._rendered is None:
+        if self._rendered is None or self._rendered_without != self.canvas.color2:
             size = self._content.size()
-            white = QColor(Qt.GlobalColor.white).rgba()
+            self._rendered_without = QColor(self.canvas.color2)
             keep = QImage(size, QImage.Format.Format_ARGB32)
             keep.fill(Qt.GlobalColor.black)
+            without = self._rendered_without.rgba()
             argb = self._content.convertToFormat(QImage.Format.Format_ARGB32)
-            keep.setAlphaChannel(argb.createMaskFromColor(white, Qt.MaskMode.MaskOutColor))
+            keep.setAlphaChannel(argb.createMaskFromColor(without, Qt.MaskMode.MaskOutColor))
             self._rendered = self._content.copy()
             painter = QPainter(self._rendered)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
@@ -160,12 +167,12 @@ class SelectionTool(BaseTool):
         return self._rendered
 
     def _paint_moved(self, painter: QPainter) -> None:
-        self._clear_origin(painter, QColor(Qt.GlobalColor.white))
+        self._clear_origin(painter)
         painter.drawImage(self._selection_rect.topLeft(), self._rendered_content())
 
     def commit_pending(self) -> None:
         if self._is_changed():
-            self.canvas.push_undo()
+            self.canvas.push_undo(self._joined_revision)
             painter = QPainter(self.canvas.image())
             self._paint_moved(painter)
             painter.end()
@@ -175,8 +182,14 @@ class SelectionTool(BaseTool):
 
     def undo_pending(self) -> bool:
         undone = self._selecting or self._is_changed()
+        if self._grew_canvas():
+            undone = False  # goes on to undo that as well
         self.reset_selection()
         return undone
+
+    def _grew_canvas(self) -> bool:
+        joined = self._joined_revision
+        return joined is not None and joined == self.canvas.revision()
 
     # --- Commands ------------------------------------------------------------------------
 
@@ -207,14 +220,25 @@ class SelectionTool(BaseTool):
         if self._origin_path is not None:
             self.canvas.push_undo()
             painter = QPainter(self.canvas.image())
-            self._clear_origin(painter, QColor(self.canvas.color2))
+            self._clear_origin(painter)
             painter.end()
             self.canvas.update_image_item()
-        self.reset_selection()
+        self._drop()
+
+    def _drop(self) -> None:
+        """Forget what is floating, and the room made for it."""
+        if self._grew_canvas():
+            self.canvas.undo()
+        else:
+            self.reset_selection()
 
     def paste_selection(self, image: QImage) -> None:
-        """Float `image` in the middle of the visible part of the canvas."""
+        """Float `image` in the middle of the visible part of the canvas, growing it to fit."""
         self.commit_pending()
+        size = self.canvas.image().size()
+        needed = size.expandedTo(image.size())
+        if needed != size:
+            self.canvas.resize_canvas(needed.width(), needed.height())
         bounds = self.canvas.image().rect()
         visible = self.canvas.visible_image_rect()
         center = (bounds if visible.isEmpty() else visible).center()
@@ -223,6 +247,8 @@ class SelectionTool(BaseTool):
         rect.moveLeft(max(0, min(rect.left(), bounds.width() - rect.width())))
         rect.moveTop(max(0, min(rect.top(), bounds.height() - rect.height())))
         self._float(image, rect, None)
+        if needed != size:
+            self._joined_revision = self.canvas.revision()
 
     def transform_selection(self, operation: Callable[[QImage], QImage]) -> None:
         """Flip or rotate just the selected pixels around their centre."""
@@ -351,7 +377,7 @@ class SelectionTool(BaseTool):
         if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.delete_selection()
         elif key == Qt.Key.Key_Escape:
-            self.reset_selection()
+            self._drop()
         elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.commit_pending()
         elif key in ARROW_KEYS:
@@ -374,12 +400,14 @@ class SelectionTool(BaseTool):
             if self._mode == self.MODE_RECT:
                 self._paint_frame(painter, QRectF(self._marquee_rect()))
             else:
-                painter.setPen(QPen(ACCENT, 0, Qt.PenStyle.DashLine))
-                painter.setBrush(QBrush(QColor(0, 120, 255, 30)))
+                inside = theme().accent
+                inside.setAlpha(30)
+                painter.setPen(QPen(theme().accent, 0, Qt.PenStyle.DashLine))
+                painter.setBrush(QBrush(inside))
                 painter.drawPolygon(QPolygonF([QPointF(p) for p in self._freeform_path]))
         elif self._has_selection:
             if self._origin_path is not None and not self._is_changed():
-                painter.setPen(QPen(ACCENT, 0, Qt.PenStyle.DashLine))
+                painter.setPen(QPen(theme().accent, 0, Qt.PenStyle.DashLine))
                 painter.drawPath(self._origin_path)
             rect = QRectF(self._selection_rect)
             self._paint_frame(painter, rect)

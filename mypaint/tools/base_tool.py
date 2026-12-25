@@ -1,6 +1,7 @@
+import math
 from collections.abc import Iterable
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -13,11 +14,11 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 
+from mypaint.services.theme_service import theme
+
 # Screen pixels
 HANDLE_SIZE = 8
 HANDLE_REACH = 2  # extra room around a handle that still grabs it
-
-ACCENT = QColor(0, 120, 255)
 
 HANDLE_CURSORS = {
     0: Qt.CursorShape.SizeFDiagCursor,
@@ -84,6 +85,17 @@ def drag_rect_handle(rect: QRectF, handle: int, delta: QPointF) -> QRectF:
     return QRectF(QPointF(left, top), QPointF(right, bottom)).normalized()
 
 
+def snap_to_45(start: QPointF, pos: QPointF) -> QPointF:
+    """`pos` moved so that the line from `start` is horizontal, vertical or diagonal."""
+    dx, dy = pos.x() - start.x(), pos.y() - start.y()
+    if abs(dx) > 2 * abs(dy):
+        return QPointF(pos.x(), start.y())
+    if abs(dy) > 2 * abs(dx):
+        return QPointF(start.x(), pos.y())
+    side = max(abs(dx), abs(dy))
+    return start + QPointF(math.copysign(side, dx), math.copysign(side, dy))
+
+
 class BaseTool(QObject):
     def __init__(self, canvas_widget):
         super().__init__()
@@ -115,6 +127,10 @@ class BaseTool(QObject):
 
     def redo_pending(self) -> bool:
         """Redo inside something still floating. True if the tool handled it."""
+        return False
+
+    def can_redo(self) -> bool:
+        """Whether redo_pending() has something to redo."""
         return False
 
     def has_pending(self) -> bool:
@@ -190,12 +206,12 @@ class BaseTool(QObject):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(Qt.GlobalColor.white, 0))
         painter.drawRect(rect)
-        painter.setPen(QPen(ACCENT, 0, Qt.PenStyle.DashLine))
+        painter.setPen(QPen(theme().accent, 0, Qt.PenStyle.DashLine))
         painter.drawRect(rect)
 
     def _paint_handles(self, painter: QPainter, points: Iterable[QPointF], px: float) -> None:
         painter.setPen(QPen(Qt.GlobalColor.white, 0))
-        painter.setBrush(QBrush(ACCENT))
+        painter.setBrush(QBrush(theme().accent))
         size = HANDLE_SIZE * px
         for pt in points:
             painter.drawRect(QRectF(pt.x() - size / 2, pt.y() - size / 2, size, size))
@@ -207,8 +223,10 @@ class StrokeTool(BaseTool):
     def __init__(self, canvas_widget, size: int = 1):
         super().__init__(canvas_widget)
         self._size = size
-        self._last_point = None
+        self._first_point = QPoint()
+        self._last_point = QPoint()
         self._drawing = False
+        self._straight = False  # Shift was held when the stroke began
         self._button = Qt.MouseButton.NoButton
 
     def set_size(self, size: int) -> None:
@@ -225,12 +243,19 @@ class StrokeTool(BaseTool):
         self._drawing = True
         # Move events do not say which button started the drag, so remember it.
         self._button = event.button()
-        self._last_point = self._current_pos
+        self._straight = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self._first_point = self._last_point = self._current_pos
         self._stroke(self._last_point, self._last_point)
 
     def mouse_move_event(self, event: QMouseEvent) -> None:
         super().mouse_move_event(event)
         if not self._drawing:
+            return
+        if self._straight:
+            start = self._first_point
+            self._last_point = snap_to_45(QPointF(start), QPointF(self._current_pos)).toPoint()
+            self.canvas.clear_preview()
+            self._stroke(start, self._last_point)
             return
         self._stroke(self._last_point, self._current_pos)
         self._last_point = self._current_pos
@@ -293,10 +318,13 @@ class StrokeTool(BaseTool):
         offset = (self._size % 2) / 2
         return QPointF(pos.x() + offset, pos.y() + offset)
 
+    def _tip_radius(self) -> float:
+        return self._size / 2
+
     def paint_decorations(self, painter: QPainter, px: float) -> None:
         """Outline of the tip, once it is big enough on screen to be useful."""
         pos = self.canvas.hover_pos()
-        radius = self._size / 2
+        radius = self._tip_radius()
         if pos is None or radius < 3 * px:
             return
         center = self._tip_center(pos)

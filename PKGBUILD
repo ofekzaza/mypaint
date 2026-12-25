@@ -1,32 +1,40 @@
-# Maintainer: Your Name <you@example.com>
+# Maintainer: ofekzaza <https://github.com/ofekzaza>
 
 pkgname=mypaint
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="Minimal MS Paint clone for Linux"
+pkgdesc="MS Paint clone for Omarchy Linux / Hyprland"
 arch=('any')
-url="https://github.com/your-username/mypaint"
+url="https://github.com/ofekzaza/mypaint"
 license=('MIT')
 depends=(
+    'pyside6'
     'python'
-    'python-pyside6'
+    'qt6-svg'
+    'qt6-wayland'
 )
 makedepends=(
-    'uv'
+    'python-build'
+    'python-hatchling'
     'python-installer'
 )
-source=("$pkgname-$pkgver.tar.gz::https://github.com/your-username/mypaint/archive/v$pkgver.tar.gz")
+optdepends=(
+    'wl-clipboard: keep a copied picture after the window is closed'
+    'xdg-desktop-portal: file dialogs of the desktop'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 build() {
-    cd "$srcdir/$pkgname-$pkgver"
-    uv build --wheel
+    cd "$pkgname-$pkgver"
+    python -m build --wheel --no-isolation
 }
 
 package() {
-    cd "$srcdir/$pkgname-$pkgver"
+    cd "$pkgname-$pkgver"
     python -m installer --destdir="$pkgdir" dist/*.whl
 
     install -Dm644 mypaint.desktop "$pkgdir/usr/share/applications/mypaint.desktop"
     install -Dm644 mypaint.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/mypaint.svg"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
